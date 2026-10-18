@@ -629,6 +629,7 @@ class LivePacketCapture:
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._lock = threading.Lock()
+        self._processing_error_logged = False
         self.completed: deque[Flow] = deque(maxlen=MAX_CAPTURE_QUEUE)
         self.rule_alerts: deque[dict] = deque(maxlen=MAX_RULE_ALERT_QUEUE)
 
@@ -675,7 +676,7 @@ class LivePacketCapture:
             while not self._stop.is_set():
                 sniff_kwargs = {
                     "iface": self.interface,
-                    "prn": self._on_packet,
+                    "prn": self._safe_on_packet,
                     "store": False,
                     "timeout": 1,
                     "promisc": self.promiscuous,
@@ -762,6 +763,53 @@ class LivePacketCapture:
         with self._lock:
             self.metrics["packets_accepted"] += 1
             self.metrics["ip_packets_passed_filters"] += 1
+
+    def _safe_on_packet(self, packet: Any) -> None:
+        try:
+            self._on_packet(packet)
+        except Exception as exc:
+            with self._lock:
+                self.metrics["packets_dropped_processing_error"] += 1
+                should_log = not self._processing_error_logged
+                self._processing_error_logged = True
+            if should_log:
+                logger.error(
+                    "capture_packet_processing_failed",
+                    extra={
+                        "event": "packet_processing_failed",
+                        "exception_type": type(exc).__name__,
+                        "exception_message": str(exc)[:200],
+                        "packet_context": self._packet_context(packet),
+                    },
+                )
+
+    @staticmethod
+    def _packet_context(packet: Any) -> dict[str, Any]:
+        context: dict[str, Any] = {"packet_type": type(packet).__name__}
+        try:
+            context["layers"] = [layer.__name__ for layer in packet.layers()]
+        except Exception:
+            context["layers"] = []
+        for layer_name, fields in (
+            ("IP", ("src", "dst", "proto")),
+            ("IPv6", ("src", "dst", "nh")),
+            ("ARP", ("op", "psrc", "pdst", "hwsrc", "hwdst")),
+        ):
+            try:
+                from scapy.layers.inet import IP
+                from scapy.layers.inet6 import IPv6
+                from scapy.layers.l2 import ARP
+
+                layer_type = {"IP": IP, "IPv6": IPv6, "ARP": ARP}[layer_name]
+                layer = packet.getlayer(layer_type)
+                if layer is not None:
+                    context[layer_name] = {
+                        field_name: str(getattr(layer, field_name, ""))
+                        for field_name in fields
+                    }
+            except Exception:
+                continue
+        return context
 
     def _address_pair_allowed(
         self,

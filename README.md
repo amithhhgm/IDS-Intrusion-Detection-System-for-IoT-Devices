@@ -376,10 +376,13 @@ not included in the callback-visible denominator.
 
 The prior Scapy warning text was
 `Socket <L2ListenSocket ...> failed with 'proto'. It was closed.` A packet
-`'proto'` alone does not identify the exception type or the frame that caused
-it, and does not prove truncation. Compare interface RX-counter deltas with
-Scapy callback counts during diagnosis; they may differ because of filtering,
-packet direction, and driver accounting.
+callback exception could make Scapy close that socket. The callback now catches
+and skips a bad frame, logs the exception type/message and payload-free
+layer/address context once, and continues to later frames. `'proto'` alone does
+not identify the exception type or the frame that caused it, and does not prove
+truncation. Compare interface RX-counter deltas with Scapy callback counts
+during diagnosis; they may differ because of filtering, packet direction, and
+driver accounting.
 
 The live sidebar's **Capture diagnostics** expander is read-only and reports
 the same per-reason callback-visible packet counters, accepted packets, ARP

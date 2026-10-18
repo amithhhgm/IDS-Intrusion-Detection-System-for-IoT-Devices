@@ -481,3 +481,39 @@ def test_packet_drop_counters_account_for_every_callback_packet(monkeypatch):
     assert capture.metrics["packets_dropped_link_local"] == 1
     assert capture.metrics["packets_dropped_non_ip"] == 1
     assert capture.metrics["packets_dropped_bpf"] == 0
+
+
+def test_packet_processing_exception_is_logged_and_later_frames_continue(
+    monkeypatch, caplog
+):
+    from scapy.all import Ether, IP, TCP
+
+    import dashboard.live_capture as capture_module
+
+    capture = LivePacketCapture(interface="lo")
+    original = capture_module.packet_to_record
+    calls = 0
+
+    def fail_first_frame(packet):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise KeyError("proto")
+        return original(packet)
+
+    monkeypatch.setattr(capture_module, "packet_to_record", fail_first_frame)
+    packet = Ether() / IP(src="192.168.1.37", dst="192.168.1.20") / TCP(dport=443)
+    capture._safe_on_packet(packet)
+    capture._safe_on_packet(packet)
+
+    assert capture.metrics["packets_captured"] == 2
+    assert capture.metrics["packets_accepted"] == 1
+    assert capture.metrics["packets_dropped_processing_error"] == 1
+    error_records = [
+        record for record in caplog.records
+        if record.message == "capture_packet_processing_failed"
+    ]
+    assert len(error_records) == 1
+    assert error_records[0].exception_type == "KeyError"
+    assert error_records[0].exception_message == "'proto'"
+    assert "IP" in error_records[0].packet_context["layers"]
