@@ -201,10 +201,10 @@ empty, or mismatched. If `XAI_IDS_DASHBOARD_PASSWORD_HASH` is already exported,
 the launcher warns because that environment value overrides `.env`; run
 `unset XAI_IDS_DASHBOARD_PASSWORD_HASH` in that shell before future launches.
 
-For live capture on `wlp8s0`, `./scripts/run_dashboard.sh --setcap` prints the
-one-time packet-capture capability command and then starts the dashboard. The
-launcher does not run `sudo` or change capabilities; review and run the printed
-command yourself, then restart the dashboard. The API is started separately:
+The dashboard launcher does not grant packet-capture capabilities. For live
+capture, use the provided non-root systemd unit or the Docker option below;
+avoid adding broad capabilities to the shared system Python interpreter. The
+API is started separately:
 
 ```bash
 ./venv/bin/uvicorn dashboard.api:app --host 0.0.0.0 --port 8000
@@ -222,24 +222,33 @@ denylist drops it when either endpoint matches.
 | Environment setting | Default | Purpose |
 | --- | --- | --- |
 | `XAI_IDS_CAPTURE_BPF` | empty | Optional Scapy/libpcap BPF expression. |
+| `XAI_IDS_CAPTURE_PROMISCUOUS` | `false` | Request promiscuous capture; requires NET_ADMIN, so keep disabled in the NET_RAW-only Docker option. |
 | `XAI_IDS_CAPTURE_ALLOWLIST` | empty | Only keep flows matching an endpoint. |
 | `XAI_IDS_CAPTURE_DENYLIST` | empty | Drop flows matching either endpoint. |
 | `XAI_IDS_CAPTURE_BROADCAST_CIDRS` | `255.255.255.255/32` | Broadcast IPs/networks to drop, including directed broadcasts. |
-| `XAI_IDS_DROP_PUBLIC` | `false` | Also drop flows with public endpoints. |
+| `XAI_IDS_DROP_PUBLIC` | `true` | Also drop flows with public endpoints. |
 | `XAI_IDS_SOURCE_IP_WINDOWS` | `false` | Aggregate live packets by source IP instead of five-tuple. |
 | `XAI_IDS_SOURCE_WINDOW_PACKETS` | `10` | Maximum packets in a source-IP feature window. |
 | `XAI_IDS_SOURCE_WINDOW_SECONDS` | `2.0` | Maximum elapsed seconds in a source-IP feature window. |
 | `XAI_IDS_SCAN_DISTINCT_HOSTS` | `5` | Rule heuristic host-discovery threshold per source. |
 | `XAI_IDS_SCAN_DISTINCT_PORTS` | `10` | Rule heuristic port threshold on one destination host. |
 | `XAI_IDS_SCAN_WINDOW_SECONDS` | `2.0` | Sliding window for live scan heuristic counters. |
+| `XAI_IDS_SOURCE_ALERT_RATE_LIMIT` | `20` | Maximum ML alerts per source in the configured rate window. |
+| `XAI_IDS_SOURCE_ALERT_WINDOW_SECONDS` | `60.0` | Per-source ML alert rate-limit window. |
+| `XAI_IDS_CAPTURE_STALL_SECONDS` | `30` | Seconds without a packet before the visible stalled-capture warning. |
 | `XAI_IDS_ATTACKER_IPS` | empty | Optional attacker laptop IP address(es), each a single IP. |
 | `XAI_IDS_DEMO_HOSTS` | monitor IP | Individual IP addresses allowed by the sidebar's “Demo hosts only” filter; do not use CIDRs here. |
+| `XAI_IDS_DEMO_HOSTS_ONLY` | `true` | Drop flows unless source or destination matches a configured demo host. |
 | `XAI_IDS_OOD_THRESHOLD` | `0.10` | Fraction of features outside training p01-p99 that withholds classification. |
 
-The demo-host filter admits any flow whose source **or** destination IP matches
+The live-safe defaults enable **Demo hosts only**, **Drop public endpoints**,
+and the OOD guard. The demo-host filter admits any flow whose source **or**
+destination IP matches
 one of the individual addresses in `XAI_IDS_DEMO_HOSTS`. With only the monitor
 IP listed, the stream therefore includes all traffic to or from the monitor,
-not just traffic from a known attacker. Attacker IPs are optional; when set,
+not just traffic from a known attacker, including private-gateway flows unless
+the gateway is added to `XAI_IDS_CAPTURE_DENYLIST`. A dynamic gateway is not
+auto-discovered or excluded. Attacker IPs are optional; when set,
 add each exact address to `XAI_IDS_DEMO_HOSTS` too. The separate
 `XAI_IDS_CAPTURE_ALLOWLIST` can remain broader, but `XAI_IDS_DEMO_HOSTS` does
 not accept CIDRs. **Drop public endpoints** keeps internet-address flows out;
@@ -249,6 +258,9 @@ because the monitor is the source endpoint of each outgoing probe.
 `XAI_IDS_SKIP_CAPABILITY_CHECK=true` is a testing-only override for automated
 tests that cannot exercise packet-capture capabilities. Do not put it in
 `.env` or `.env.example`; the real preflight must run without it.
+`XAI_IDS_CAPTURE_PROMISCUOUS` defaults to false; enabling it requires
+`CAP_NET_ADMIN`, which is available only in the reviewed systemd option, not the
+NET_RAW-only container.
 
 The VS Code `python.terminal.useEnvFile` setting is not needed for this project
 and should stay off. `scripts/run_dashboard.sh` reads the gitignored `.env`
@@ -290,7 +302,11 @@ is directed at the monitor or when the attacker uses ARP requests on the LAN.
 ARP is a link-layer protocol and is not an IP flow, so the normal IP-flow
 heuristic ignores it. The new ARP-sweep rule treats ARP `who-has` requests as a
 separate live rule: it counts distinct target IPs per sender (MAC + IP) over
-the same sliding window and raises a review alert when the threshold is reached.
+the two-second default sliding window and raises a review alert at five distinct
+targets (six triggers; three do not). ARP replies and gratuitous ARP are
+ignored. The ARP rule uses the capture allowlist and deliberately ignores the
+demo-host-only list, so an attacker sender can be observed when only the
+monitor is in the demo-host list.
 This is intentionally separate from the ML/OOD path and does not change the
 trained model, OOD guard, confidence threshold, or auth logic.
 
@@ -298,7 +314,7 @@ Capture a presumed-benign sample and report raw model false positives plus the
 guarded outcomes (no automatic retraining):
 
 ```bash
-sudo ./venv/bin/python calibrate_benign.py --minutes 5 --interface wlp8s0 \
+./venv/bin/python calibrate_benign.py --minutes 5 --interface wlp8s0 \
 	--bpf-filter 'host 172.20.10.4 and not multicast and not broadcast'
 ```
 
@@ -306,6 +322,27 @@ Use `--include-features` to include raw vectors in the JSON report. Verify the
 capture window is actually benign before interpreting its false-positive rate.
 Adding vetted laptop samples as an extra benign class is a separate, manual
 training decision; calibration never changes the model.
+
+The readiness check requires a passing calibration report:
+
+```bash
+XAI_IDS_BENIGN_CALIBRATION_REPORT=reports/benign_calibration.json \
+  ./scripts/demo_ready.sh
+```
+
+The calibration requires capture permission. It must run on the monitor laptop
+while idle and must report zero guarded ML attack-class or rule-based alerts to pass the demo-ready
+check.
+
+The live sidebar's **Capture diagnostics** expander is read-only and reports
+packets captured, multicast/link-local/public/demo-host/BPF drops, ARP packets,
+IP flows built, flows withheld, and rule alerts. The BPF drop count cannot be
+observed exactly after packets are discarded in the capture backend/kernel.
+Alerts are retained in `logs/alerts.sqlite` up to the configured 10,000-row
+limit; the dashboard provides JSON and CSV exports. Withheld-flow metadata is
+written to a size-capped rotating JSONL audit file, without packet payloads.
+Structured application logs are rotating JSONL and redact common secret
+assignment patterns.
 
 #### Live demo checklist
 
@@ -345,13 +382,9 @@ Expected result: a live alert with **Rule | Live** and the text **Possible host 
 3. Troubleshooting:
 
 - Confirm the interface name is correct (`wlp8s0` when present).
-- Run the one-time capability fix if needed:
-
-```bash
-sudo setcap cap_net_raw,cap_net_admin=eip "$(readlink -f ./venv/bin/python)"
-```
-
-- Restart the dashboard after the capability fix.
+- Use the reviewed non-root systemd service or NET_RAW-only Docker option if
+  live capture lacks permission; do not grant capabilities to shared Python.
+- Restart the dashboard manually after changing deployment permissions.
 - Confirm the scanner and target are on the same subnet or the allowlist includes the target subnet.
 - If the rule does not fire, check that the BPF filter and allowlist still admit the scan traffic. On Wi‑Fi, unicast probes to other hosts are usually invisible to the monitor; only traffic addressed to the monitor or broadcast/ARP traffic is seen. The ARP-sweep rule is intentionally applied to ARP `who-has` requests even when the monitor is not the target, while the demo-host filter is intentionally not applied to those ARP probes.
 - Do not treat the rule alert as a trained-model detection; the rule is heuristic-only and the model/OOD guard remain untouched.
@@ -440,12 +473,53 @@ cp .env.example .env
 docker compose up --build
 ```
 
-The image bakes in the approximately 59 MB LightGBM model, scaler, and inference
-metadata. The large raw datasets, training checkpoints, test artifacts, and
-unrelated models are excluded by `.dockerignore`. Caddy is the only host-exposed
+The image does not contain trained artifacts. The `saved_models/` directory is
+mounted read-only into the API and dashboard containers, and startup refuses to
+load when required model, scaler, or OOD artifacts are absent or fail the
+committed SHA-256 manifest in `artifacts/model_checksums.json`. A fresh clone
+must either obtain the exact trusted artifacts separately and verify them with
+`./venv/bin/python scripts/verify_artifacts.py`, or rebuild them from the
+official CICIoT2023 dataset using
+`./venv/bin/python train.py --dataset ciciot2023 --max-rows-per-file 5000`.
+Training writes new checksums to the manifest; review and commit that manifest
+only when the new artifacts are intentionally released. The current manifest
+expects these hashes for the existing artifact set:
+
+| Artifact | Expected SHA-256 |
+| --- | --- |
+| `lightgbm_model.pkl` | `a7863f43d219a4c103c71b893009f1b9f09dd09e6213f0f8f3f0528ef10d2564` |
+| `scaler.pkl` | `8243547e315e1de4452472649ec86763f09a96b583e885e8013e23c9c56d133d` |
+| `live_ood_reference.pkl` | `3eaf48c7d894e21ef4af5445e39f52ed4e8c2f0d3b330f039d7f962a14713156` |
+
+The `requirements-lock.txt` file pins the Python environment used by CI and
+constrains the service image install. The large raw datasets, training
+checkpoints, test artifacts, and unrelated models are excluded by
+`.dockerignore`. Caddy is the only host-exposed
 service: use `https://localhost:8443`, with `/api/*` routed to FastAPI and all
 other paths routed to Streamlit. The API and dashboard ports are internal
 Compose-only ports.
+
+The dashboard container receives `NET_RAW` only, drops all other capabilities,
+uses a read-only root filesystem, and gets writable temporary runtime
+directories via `tmpfs`. Dashboard alert history, audit files, and structured
+logs are stored in the persistent `dashboard_data` volume. The API container
+has no packet-capture capability.
+The mounted model directory is read-only. The Docker option does not grant
+`NET_ADMIN`.
+
+For host-based capture, `deploy/xai-ids-dashboard.service` is a template, not
+installed automatically. Create a dedicated non-root `xaiids` account, install
+the project under `/opt/xai-ids`, prepare its writable runtime directories,
+review `/etc/xai-ids/dashboard.env` permissions, then install and enable the
+unit through your system administrator's normal change process. The service
+uses `AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN`, a bounded capability
+set, `NoNewPrivileges`, and a strict filesystem policy. Do not grant capture
+capabilities to shared `/usr/bin/python3` or the project virtualenv interpreter.
+The legacy `scripts/revoke_capture.sh` helper remains available to remove
+capabilities previously assigned to an interpreter; it only prints removal
+commands and never changes capabilities itself. Inspect those commands with an
+administrator before using them. Do not retain `CAP_NET_RAW` or
+`CAP_NET_ADMIN` on shared system Python.
 
 For local development, Caddy uses `tls internal` and creates a self-signed
 certificate from its local CA. Use `curl -k` for a smoke test, or install Caddy's
@@ -485,3 +559,85 @@ The schema records feature order, class IDs, invalid training-value counts, impu
 ## Reproducibility and limitations
 
 The random state is `42`. Configuration lives in `config.py`, including row caps, split ratios, LightGBM parameters, and XAI sample size. The current unified schema maps CICIoT2023's 39 source columns into the project's 78-feature interface; unmapped slots are explicitly zero-filled. The full CICIoT2023 source is about 8.3 GB and was not run automatically because it can require substantial RAM and time. Metrics in generated artifacts are from the actual run, never placeholders.
+
+## RUNBOOK
+
+### Start and stop
+
+- For dashboard-only/demo use, set the dashboard password hash in a private
+  `.env` file and run `./scripts/run_dashboard.sh`. The API can be started
+  separately with `./venv/bin/uvicorn dashboard.api:app --host 127.0.0.1 --port 8000`.
+- For live capture, use the reviewed systemd unit or Docker Compose deployment
+  described above; do not add capabilities to the shared Python interpreter.
+- Stop a foreground dashboard/API with `Ctrl+C`; stop the service using
+  `systemctl stop xai-ids-dashboard.service`, or stop Compose with
+  `docker compose down`.
+
+### Demo-ready check
+
+1. Confirm the monitor interface and demo-host IP list are correct. Live-mode
+   defaults keep Demo hosts only, public-endpoint dropping, and the OOD guard
+   enabled.
+2. Capture an idle benign baseline with
+   `./venv/bin/python calibrate_benign.py --minutes 5 --interface <interface>`
+   while capture permission is available.
+3. Set `XAI_IDS_BENIGN_CALIBRATION_REPORT` to the resulting report and run
+   `./scripts/demo_ready.sh`. It fails if the report is missing, incomplete, or
+   contains any guarded ML attack-class or rule-based alert.
+4. Real attack detection validation needs an isolated second test laptop and a
+   user-configured capture capability; do not run scans against public or
+   third-party systems.
+
+### Password rotation
+
+Rotate the dashboard password from a visible terminal with
+`./scripts/run_dashboard.sh --reset-password`. Enter a new strong password when
+prompted. Do not share the password in chat, logs, source, or screenshots.
+Unset an overriding `XAI_IDS_DASHBOARD_PASSWORD_HASH` environment variable
+before rotating the `.env` value. Launcher and dashboard startup both reject
+missing, malformed, weak, or known-default password hashes. The login locks a
+session out after five failures for five minutes.
+
+### Capture permissions
+
+Use the non-root systemd unit or the NET_RAW-only Docker setup. The systemd unit
+is provided but not installed; inspect and adapt its account and paths before
+installation. Docker runs with a read-only filesystem, drops all capabilities
+except `NET_RAW` for the dashboard, and mounts model artifacts read-only.
+Neither option is enabled automatically by the launcher.
+
+### Troubleshooting
+
+- **Missing or mismatched artifact:** restore the trusted model/scaler/OOD files
+  or rebuild them from the official training data; verify checksums before
+  starting.
+- **Live mode refuses to start:** read the displayed configuration validation
+  errors, correct the environment values/IPs/CIDRs/ranges, then restart
+  manually when appropriate.
+- **Capture permission denied:** use the reviewed systemd or Docker option;
+  `scripts/revoke_capture.sh` is for removing a legacy interpreter capability.
+- **Capture stalled warning:** confirm the selected interface and that packets
+  are expected. Filtered or quiet traffic may legitimately leave the packet
+  timer stale.
+- **No ML alert:** check the withheld-flow and diagnostics counters. OOD,
+  confidence, semantic, host, and address safeguards intentionally withhold
+  flows rather than converting them into alerts.
+- **No benign calibration report:** calibration needs capture permission and
+  an idle monitor laptop; a report cannot be inferred from offline datasets.
+
+## Known limitations and viva notes
+
+- CICIoT2023 training traffic and real laptop traffic have a substantial
+  lab-to-live domain shift. The OOD guard and semantic checks fail closed, but
+  they cannot make an out-of-distribution classifier reliable.
+- Wi-Fi capture visibility depends on the adapter, access point, monitor mode,
+  and whether traffic is addressed to the monitor. A normal client interface
+  does not see every other station's unicast traffic.
+- ML detections are intended to be reliable only on in-distribution data.
+  Rule-based host-discovery/scan alerts are heuristics and require separate
+  validation on the actual network.
+- BPF drops occur in the capture backend/kernel before Scapy receives packets;
+  the dashboard cannot report an exact kernel-level BPF drop count.
+- The committed model checksum manifest identifies the expected binary
+  artifacts, but those large artifacts are intentionally not tracked. Fresh
+  clones need trusted artifact distribution or a local training run.

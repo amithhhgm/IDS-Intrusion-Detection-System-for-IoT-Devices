@@ -16,11 +16,7 @@ processed
 logs
 results
 reports
-saved_models/*.pt
-saved_models/*random_forest*
-saved_models/lightgbm_model.txt
-saved_models/llm_cache.json
-saved_models/shap_cache.json
+saved_models
 tests
 experiments
 *.ipynb

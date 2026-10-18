@@ -1,0 +1,25 @@
+[Unit]
+Description=XAI-IDS Streamlit dashboard with restricted packet capture
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=xaiids
+Group=xaiids
+WorkingDirectory=/opt/xai-ids
+EnvironmentFile=/etc/xai-ids/dashboard.env
+ExecStart=/bin/bash /opt/xai-ids/scripts/run_dashboard.sh
+Restart=on-failure
+RestartSec=3
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/xai-ids/logs /opt/xai-ids/results /opt/xai-ids/reports /opt/xai-ids/processed /opt/xai-ids/raw_data
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

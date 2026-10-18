@@ -26,13 +26,16 @@ case "${XAI_IDS_DASHBOARD_PASSWORD_HASH:-}" in
   *) printf 'source=missing\\n' ;;
 esac
 if [[ "${FAKE_PRINT_LIVE_ENV:-}" == true ]]; then
-  printf 'live=%s\\ndemo_only=%s\\ndrop_public=%s\\ncapture_allowlist=%s\\ndemo_hosts=%s\\nOOD=%s\\nsource_windows=%s\\nsource_packets=%s\\nsource_seconds=%s\\nscan_hosts=%s\\nscan_ports=%s\\nscan_window=%s\\ndenylist=%s\\n' \\
+  printf 'live=%s\\ndemo_only=%s\\ndrop_public=%s\\ncapture_allowlist=%s\\ndemo_hosts=%s\\nOOD=%s\\npromiscuous=%s\\nsource_windows=%s\\nsource_packets=%s\\nsource_seconds=%s\\nscan_hosts=%s\\nscan_ports=%s\\nscan_window=%s\\nalert_rate=%s\\nalert_window=%s\\ncapture_stall=%s\\ndenylist=%s\\n' \\
     "${XAI_IDS_LIVE_CAPTURE_MODE:-unset}" "${XAI_IDS_DEMO_HOSTS_ONLY:-unset}" \\
     "${XAI_IDS_DROP_PUBLIC:-unset}" "${XAI_IDS_CAPTURE_ALLOWLIST:-unset}" \\
     "${XAI_IDS_DEMO_HOSTS:-unset}" "${XAI_IDS_OOD_THRESHOLD:-unset}" \\
+    "${XAI_IDS_CAPTURE_PROMISCUOUS:-unset}" \\
     "${XAI_IDS_SOURCE_IP_WINDOWS:-unset}" "${XAI_IDS_SOURCE_WINDOW_PACKETS:-unset}" \\
     "${XAI_IDS_SOURCE_WINDOW_SECONDS:-unset}" "${XAI_IDS_SCAN_DISTINCT_HOSTS:-unset}" \\
     "${XAI_IDS_SCAN_DISTINCT_PORTS:-unset}" "${XAI_IDS_SCAN_WINDOW_SECONDS:-unset}" \\
+    "${XAI_IDS_SOURCE_ALERT_RATE_LIMIT:-unset}" "${XAI_IDS_SOURCE_ALERT_WINDOW_SECONDS:-unset}" \\
+    "${XAI_IDS_CAPTURE_STALL_SECONDS:-unset}" \\
     "${XAI_IDS_CAPTURE_DENYLIST:-unset}"
 fi
 '''
@@ -100,6 +103,22 @@ def test_launcher_fails_fast_without_hash_on_noninteractive_stdin(tmp_path):
     assert "password" not in result.stdout.lower()
 
 
+def test_dashboard_startup_rejects_missing_malformed_and_weak_password_hashes():
+    import pytest
+
+    from dashboard.app import validate_dashboard_password_configuration
+
+    for configured_hash in (
+        None,
+        "not-a-sha256-hash",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    ):
+        with pytest.raises(ValueError):
+            validate_dashboard_password_configuration(configured_hash)
+
+    validate_dashboard_password_configuration("f" * 64)
+
+
 def test_launcher_prefers_environment_hash_to_env_file(tmp_path):
     project, launcher = _make_isolated_project(tmp_path)
     (project / ".env").write_text(
@@ -157,6 +176,7 @@ def test_launcher_loads_live_settings_safely_with_environment_precedence(tmp_pat
         "XAI_IDS_LIVE_CAPTURE_MODE=true\n"
         "XAI_IDS_DEMO_HOSTS_ONLY=true\n"
         "XAI_IDS_DROP_PUBLIC=true\n"
+        "XAI_IDS_CAPTURE_PROMISCUOUS=false\n"
         "XAI_IDS_CAPTURE_ALLOWLIST=file-allowlist\n"
         "XAI_IDS_DEMO_HOSTS=file-demo\n"
         '  export XAI_IDS_OOD_THRESHOLD = "0.44"\n'
@@ -166,17 +186,23 @@ def test_launcher_loads_live_settings_safely_with_environment_precedence(tmp_pat
         "XAI_IDS_SCAN_DISTINCT_HOSTS=7\n"
         "XAI_IDS_SCAN_DISTINCT_PORTS=13\n"
         "XAI_IDS_SCAN_WINDOW_SECONDS=4.5\n"
+        "XAI_IDS_SOURCE_ALERT_RATE_LIMIT=9\n"
+        "XAI_IDS_SOURCE_ALERT_WINDOW_SECONDS=25.0\n"
+        "XAI_IDS_CAPTURE_STALL_SECONDS=45\n"
         f"XAI_IDS_CAPTURE_DENYLIST=$(touch {marker})\n"
     )
     environment = os.environ.copy()
     for key in (
         "XAI_IDS_DASHBOARD_PASSWORD_HASH", "XAI_IDS_LIVE_CAPTURE_MODE",
         "XAI_IDS_DEMO_HOSTS_ONLY", "XAI_IDS_DROP_PUBLIC",
+        "XAI_IDS_CAPTURE_PROMISCUOUS",
         "XAI_IDS_CAPTURE_ALLOWLIST", "XAI_IDS_DEMO_HOSTS",
         "XAI_IDS_OOD_THRESHOLD", "XAI_IDS_SOURCE_IP_WINDOWS",
         "XAI_IDS_SOURCE_WINDOW_PACKETS", "XAI_IDS_SOURCE_WINDOW_SECONDS",
         "XAI_IDS_SCAN_DISTINCT_HOSTS", "XAI_IDS_SCAN_DISTINCT_PORTS",
-        "XAI_IDS_SCAN_WINDOW_SECONDS", "XAI_IDS_CAPTURE_DENYLIST",
+        "XAI_IDS_SCAN_WINDOW_SECONDS", "XAI_IDS_SOURCE_ALERT_RATE_LIMIT",
+        "XAI_IDS_SOURCE_ALERT_WINDOW_SECONDS", "XAI_IDS_CAPTURE_STALL_SECONDS",
+        "XAI_IDS_CAPTURE_DENYLIST",
     ):
         environment.pop(key, None)
     environment.update({
@@ -206,19 +232,23 @@ def test_launcher_loads_live_settings_safely_with_environment_precedence(tmp_pat
         "capture_allowlist=environment-allowlist",
         "demo_hosts=environment-demo",
         "OOD=0.44",
+        "promiscuous=false",
         "source_windows=true",
         "source_packets=17",
         "source_seconds=3.25",
         "scan_hosts=7",
         "scan_ports=99",
         "scan_window=4.5",
+        "alert_rate=9",
+        "alert_window=25.0",
+        "capture_stall=45",
         f"denylist=$(touch {marker})",
     ]
     assert not marker.exists()
     assert "b" * 64 not in result.stdout + result.stderr
 
 
-def test_setcap_option_only_prints_the_command(tmp_path):
+def test_legacy_setcap_option_is_rejected(tmp_path):
     project, launcher = _make_isolated_project(tmp_path)
     environment = os.environ.copy()
     environment.pop("XAI_IDS_DASHBOARD_PASSWORD_HASH", None)
@@ -234,11 +264,10 @@ def test_setcap_option_only_prints_the_command(tmp_path):
         check=False,
     )
 
-    assert result.returncode == 1
-    assert result.stdout == (
-        'sudo setcap cap_net_raw,cap_net_admin=eip "$(readlink -f ./venv/bin/python)"\n'
-    )
-    assert "Dashboard authentication is not configured" in result.stderr
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert "--reset-password" in result.stderr
+    assert "sudo setcap" not in result.stdout + result.stderr
 
 
 def test_noninteractive_password_reset_fails_fast_without_changing_env(tmp_path):

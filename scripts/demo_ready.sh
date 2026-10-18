@@ -19,10 +19,13 @@ load_env_file() {
         local value="${BASH_REMATCH[2]}"
         case "$key" in
             XAI_IDS_LIVE_CAPTURE_MODE|XAI_IDS_CAPTURE_INTERFACE|\
+            XAI_IDS_CAPTURE_PROMISCUOUS|\
             XAI_IDS_MONITOR_IP|XAI_IDS_CAPTURE_ALLOWLIST|XAI_IDS_DEMO_HOSTS|\
             XAI_IDS_DEMO_HOSTS_ONLY|XAI_IDS_DROP_PUBLIC|XAI_IDS_OOD_THRESHOLD|\
             XAI_IDS_SCAN_DISTINCT_HOSTS|XAI_IDS_SCAN_DISTINCT_PORTS|\
-            XAI_IDS_SCAN_WINDOW_SECONDS|XAI_IDS_CONFIDENCE_THRESHOLD) ;;
+            XAI_IDS_SCAN_WINDOW_SECONDS|XAI_IDS_SOURCE_ALERT_RATE_LIMIT|\
+            XAI_IDS_SOURCE_ALERT_WINDOW_SECONDS|XAI_IDS_CAPTURE_STALL_SECONDS|\
+            XAI_IDS_CONFIDENCE_THRESHOLD) ;;
             *) continue ;;
         esac
         [[ -v "$key" ]] && continue
@@ -56,6 +59,8 @@ ood_threshold="${XAI_IDS_OOD_THRESHOLD:-0.10}"
 scan_hosts="${XAI_IDS_SCAN_DISTINCT_HOSTS:-5}"
 scan_ports="${XAI_IDS_SCAN_DISTINCT_PORTS:-10}"
 scan_window="${XAI_IDS_SCAN_WINDOW_SECONDS:-2.0}"
+source_alert_limit="${XAI_IDS_SOURCE_ALERT_RATE_LIMIT:-20}"
+source_alert_window="${XAI_IDS_SOURCE_ALERT_WINDOW_SECONDS:-60.0}"
 confidence_threshold="${XAI_IDS_CONFIDENCE_THRESHOLD:-0.70}"
 
 printf 'Effective demo settings:\n'
@@ -68,6 +73,8 @@ printf '  OOD threshold: %s\n' "$ood_threshold"
 printf '  scan distinct hosts: %s\n' "$scan_hosts"
 printf '  scan distinct ports: %s\n' "$scan_ports"
 printf '  scan window seconds: %s\n' "$scan_window"
+printf '  per-source ML alert limit: %s per %s seconds\n' \
+    "$source_alert_limit" "$source_alert_window"
 printf '  confidence review threshold: %s\n' "$confidence_threshold"
 
 counter_label='N flows withheld (out-of-distribution or low confidence)'

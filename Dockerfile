@@ -7,9 +7,8 @@ ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
 WORKDIR /build
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
-COPY requirements-service.txt .
-RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir -r requirements-service.txt
+COPY requirements-service.txt requirements-lock.txt .
+RUN pip install --no-cache-dir -r requirements-service.txt -c requirements-lock.txt
 
 FROM python:3.11-slim AS runtime
 
@@ -31,8 +30,8 @@ COPY models ./models
 COPY xai ./xai
 COPY dashboard ./dashboard
 COPY artifacts ./artifacts
-COPY saved_models/lightgbm_model.pkl saved_models/scaler.pkl saved_models/global_shap_importance.csv ./saved_models/
-RUN chown -R appuser:appuser /app
+RUN mkdir -p /app/logs /app/raw_data /app/processed /app/results /app/reports /app/saved_models /run/xai-ids \
+    && chown -R appuser:appuser /app /run/xai-ids
 USER appuser
 
 EXPOSE 8000 8501

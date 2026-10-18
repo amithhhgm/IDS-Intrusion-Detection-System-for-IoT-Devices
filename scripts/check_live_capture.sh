@@ -20,13 +20,16 @@ load_env_file() {
         case "$key" in
             XAI_IDS_DASHBOARD_PASSWORD_HASH|XAI_IDS_LIVE_CAPTURE_MODE|\
             XAI_IDS_CAPTURE_INTERFACE|XAI_IDS_MONITOR_IP|XAI_IDS_CAPTURE_BPF|\
+            XAI_IDS_CAPTURE_PROMISCUOUS|\
             XAI_IDS_CAPTURE_ALLOWLIST|XAI_IDS_CAPTURE_DENYLIST|\
             XAI_IDS_CAPTURE_BROADCAST_CIDRS|XAI_IDS_DROP_PUBLIC|\
             XAI_IDS_DEMO_HOSTS|XAI_IDS_DEMO_HOSTS_ONLY|XAI_IDS_ATTACKER_IPS|\
             XAI_IDS_OOD_THRESHOLD|XAI_IDS_SOURCE_IP_WINDOWS|\
             XAI_IDS_SOURCE_WINDOW_PACKETS|XAI_IDS_SOURCE_WINDOW_SECONDS|\
             XAI_IDS_SCAN_DISTINCT_HOSTS|XAI_IDS_SCAN_DISTINCT_PORTS|\
-            XAI_IDS_SCAN_WINDOW_SECONDS|XAI_IDS_CONFIDENCE_THRESHOLD) ;;
+            XAI_IDS_SCAN_WINDOW_SECONDS|XAI_IDS_SOURCE_ALERT_RATE_LIMIT|\
+            XAI_IDS_SOURCE_ALERT_WINDOW_SECONDS|XAI_IDS_CAPTURE_STALL_SECONDS|\
+            XAI_IDS_CONFIDENCE_THRESHOLD) ;;
             *) continue ;;
         esac
         [[ -v "$key" ]] && continue
@@ -49,9 +52,9 @@ INTERFACE="${INTERFACE:-${XAI_IDS_CAPTURE_INTERFACE:-${1:-wlp8s0}}}"
 MONITOR_IP="${XAI_IDS_MONITOR_IP:-}"
 DEMO_HOSTS="${XAI_IDS_DEMO_HOSTS:-}"
 ATTACKER_IPS="${XAI_IDS_ATTACKER_IPS:-}"
-DEMO_HOSTS_ONLY="${XAI_IDS_DEMO_HOSTS_ONLY:-false}"
+DEMO_HOSTS_ONLY="${XAI_IDS_DEMO_HOSTS_ONLY:-true}"
 CAPTURE_ALLOWLIST="${XAI_IDS_CAPTURE_ALLOWLIST:-}"
-DROP_PUBLIC="${XAI_IDS_DROP_PUBLIC:-false}"
+DROP_PUBLIC="${XAI_IDS_DROP_PUBLIC:-true}"
 OOD_THRESHOLD="${XAI_IDS_OOD_THRESHOLD:-0.10}"
 SOURCE_WINDOW_FLAG="${XAI_IDS_SOURCE_IP_WINDOWS:-false}"
 SOURCE_WINDOW_PACKETS="${XAI_IDS_SOURCE_WINDOW_PACKETS:-10}"
@@ -59,6 +62,8 @@ SOURCE_WINDOW_SECONDS="${XAI_IDS_SOURCE_WINDOW_SECONDS:-2.0}"
 SCAN_HOSTS="${XAI_IDS_SCAN_DISTINCT_HOSTS:-5}"
 SCAN_PORTS="${XAI_IDS_SCAN_DISTINCT_PORTS:-10}"
 SCAN_WINDOW_SECONDS="${XAI_IDS_SCAN_WINDOW_SECONDS:-2.0}"
+SOURCE_ALERT_RATE_LIMIT="${XAI_IDS_SOURCE_ALERT_RATE_LIMIT:-20}"
+SOURCE_ALERT_WINDOW_SECONDS="${XAI_IDS_SOURCE_ALERT_WINDOW_SECONDS:-60.0}"
 CONFIDENCE_THRESHOLD="${XAI_IDS_CONFIDENCE_THRESHOLD:-0.70}"
 SKIP_CAPABILITY_CHECK="${XAI_IDS_SKIP_CAPABILITY_CHECK:-false}"
 LIVE_CAPTURE_MODE="${XAI_IDS_LIVE_CAPTURE_MODE:-false}"
@@ -116,18 +121,18 @@ else
                 printf 'Resolved capability path: %s\n' "$CAP_PATH"
                 if [[ "$CAP_PATH" != "$RESOLVED_VENV_PYTHON" ]]; then
                     printf 'WARN: capability was found on %s rather than the resolved venv interpreter %s.\n' "$CAP_PATH" "$RESOLVED_VENV_PYTHON" >&2
-                    printf 'Cleanup: sudo setcap -r %s\n' "$CAP_PATH" >&2
+                    printf 'Cleanup: run scripts/revoke_capture.sh after retiring the legacy capability.\n' >&2
                 elif [[ "$RESOLVED_VENV_PYTHON" != "$ROOT_DIR"/* ]]; then
                     printf 'WARN: venv interpreter resolves outside the project to %s; capability applies to that shared interpreter.\n' "$RESOLVED_VENV_PYTHON" >&2
                 fi
             else
                 printf 'ERROR: %s does not have cap_net_raw.\n' "$VENV_PYTHON" >&2
-                printf 'One-time fix: sudo setcap cap_net_raw,cap_net_admin=eip "%s"\n' "$VENV_PYTHON" >&2
+                printf 'Use the provided non-root systemd unit or Docker NET_RAW-only option for live capture.\n' >&2
                 CAPABILITY_OK=false
             fi
         else
             printf 'ERROR: getcap is not installed, so capability cannot be verified.\n' >&2
-            printf 'One-time fix: sudo setcap cap_net_raw,cap_net_admin=eip "%s"\n' "$VENV_PYTHON" >&2
+            printf 'Use the provided non-root systemd unit or Docker NET_RAW-only option for live capture.\n' >&2
             CAPABILITY_OK=false
         fi
     fi
@@ -146,6 +151,8 @@ printf 'Source-IP window seconds: %s\n' "$SOURCE_WINDOW_SECONDS"
 printf 'Scan heuristic distinct hosts: %s\n' "$SCAN_HOSTS"
 printf 'Scan heuristic distinct ports: %s\n' "$SCAN_PORTS"
 printf 'Scan heuristic window seconds: %s\n' "$SCAN_WINDOW_SECONDS"
+printf 'Per-source ML alert limit: %s per %s seconds\n' \
+    "$SOURCE_ALERT_RATE_LIMIT" "$SOURCE_ALERT_WINDOW_SECONDS"
 printf 'Confidence review threshold: %s\n' "$CONFIDENCE_THRESHOLD"
 
 printf 'WARN: On Wi‑Fi, the monitor only sees traffic addressed to itself, so host discovery fires only if the scan runs on the monitor laptop itself.\n'

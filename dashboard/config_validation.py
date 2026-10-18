@@ -18,6 +18,7 @@ def validate_live_capture_settings(
     denylist: Any,
     broadcast_cidrs: Any,
     drop_public: Any,
+    capture_promiscuous: Any = False,
     demo_hosts_only: Any,
     demo_hosts: Any,
     ood_threshold: Any,
@@ -41,6 +42,7 @@ def validate_live_capture_settings(
 
     for name, value in (
         ("Drop public endpoints", drop_public),
+        ("Promiscuous capture", capture_promiscuous),
         ("Demo hosts only", demo_hosts_only),
         ("Source-IP windowing", source_ip_windows),
     ):

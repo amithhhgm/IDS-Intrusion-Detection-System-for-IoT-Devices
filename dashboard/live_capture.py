@@ -511,6 +511,7 @@ class LivePacketCapture:
         scan_distinct_hosts: int = 5,
         scan_distinct_ports: int = 10,
         scan_window_seconds: float = 2.0,
+        promiscuous: bool = False,
         restart_backoff_seconds: float = 1.0,
         max_restart_backoff_seconds: float = 30.0,
     ):
@@ -529,6 +530,7 @@ class LivePacketCapture:
             if source_ip_windows else FlowAssembler(flow_timeout)
         )
         self.bpf_filter = bpf_filter.strip()
+        self.promiscuous = promiscuous
         self.address_filter = address_filter
         self.scan_heuristic = ScanHeuristic(
             distinct_hosts=scan_distinct_hosts,
@@ -609,6 +611,7 @@ class LivePacketCapture:
                     "prn": self._on_packet,
                     "store": False,
                     "timeout": 1,
+                    "promisc": self.promiscuous,
                 }
                 if self.bpf_filter:
                     sniff_kwargs["filter"] = self.bpf_filter

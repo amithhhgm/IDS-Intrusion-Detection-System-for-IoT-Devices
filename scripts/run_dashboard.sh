@@ -49,13 +49,16 @@ load_env_file() {
         case "$key" in
             XAI_IDS_DASHBOARD_PASSWORD_HASH|XAI_IDS_LIVE_CAPTURE_MODE|\
             XAI_IDS_CAPTURE_INTERFACE|XAI_IDS_MONITOR_IP|XAI_IDS_CAPTURE_BPF|\
+            XAI_IDS_CAPTURE_PROMISCUOUS|\
             XAI_IDS_CAPTURE_ALLOWLIST|XAI_IDS_CAPTURE_DENYLIST|\
             XAI_IDS_CAPTURE_BROADCAST_CIDRS|XAI_IDS_DROP_PUBLIC|\
             XAI_IDS_DEMO_HOSTS|XAI_IDS_DEMO_HOSTS_ONLY|XAI_IDS_ATTACKER_IPS|\
             XAI_IDS_OOD_THRESHOLD|XAI_IDS_SOURCE_IP_WINDOWS|\
             XAI_IDS_SOURCE_WINDOW_PACKETS|XAI_IDS_SOURCE_WINDOW_SECONDS|\
             XAI_IDS_SCAN_DISTINCT_HOSTS|XAI_IDS_SCAN_DISTINCT_PORTS|\
-            XAI_IDS_SCAN_WINDOW_SECONDS|XAI_IDS_CONFIDENCE_THRESHOLD) ;;
+            XAI_IDS_SCAN_WINDOW_SECONDS|XAI_IDS_SOURCE_ALERT_RATE_LIMIT|\
+            XAI_IDS_SOURCE_ALERT_WINDOW_SECONDS|XAI_IDS_CAPTURE_STALL_SECONDS|\
+            XAI_IDS_CONFIDENCE_THRESHOLD) ;;
             *) continue ;;
         esac
         [[ -v "$key" ]] && continue
@@ -72,14 +75,12 @@ load_env_file() {
     done < "$env_file"
 }
 
-show_setcap=0
 reset_password=0
 for arg in "$@"; do
     case "$arg" in
-        --setcap) show_setcap=1 ;;
         --reset-password) reset_password=1 ;;
         *)
-            printf 'Usage: %s [--setcap] [--reset-password]\n' "$0" >&2
+            printf 'Usage: %s [--reset-password]\n' "$0" >&2
             exit 2
             ;;
     esac
@@ -149,19 +150,17 @@ if [[ "$reset_password" -eq 1 ]]; then
     printf '%s\n' 'Dashboard password hash updated in .env.' >&2
 fi
 
-if [[ "$show_setcap" -eq 1 ]]; then
-    printf '%s\n' 'sudo setcap cap_net_raw,cap_net_admin=eip "$(readlink -f ./venv/bin/python)"'
-fi
-
 print_live_capture_status() {
     local capture_interface="${XAI_IDS_CAPTURE_INTERFACE:-wlp8s0}"
     local demo_hosts="${XAI_IDS_DEMO_HOSTS:-}"
-    local demo_hosts_only="${XAI_IDS_DEMO_HOSTS_ONLY:-false}"
-    local drop_public="${XAI_IDS_DROP_PUBLIC:-false}"
+    local demo_hosts_only="${XAI_IDS_DEMO_HOSTS_ONLY:-true}"
+    local drop_public="${XAI_IDS_DROP_PUBLIC:-true}"
     local ood_threshold="${XAI_IDS_OOD_THRESHOLD:-0.10}"
     local scan_hosts="${XAI_IDS_SCAN_DISTINCT_HOSTS:-5}"
     local scan_ports="${XAI_IDS_SCAN_DISTINCT_PORTS:-10}"
     local scan_window="${XAI_IDS_SCAN_WINDOW_SECONDS:-2.0}"
+    local source_alert_limit="${XAI_IDS_SOURCE_ALERT_RATE_LIMIT:-20}"
+    local source_alert_window="${XAI_IDS_SOURCE_ALERT_WINDOW_SECONDS:-60.0}"
 
     printf '\nEffective live-capture settings:\n'
     printf '  interface: %s\n' "$capture_interface"
@@ -172,6 +171,8 @@ print_live_capture_status() {
     printf '  scan distinct hosts: %s\n' "$scan_hosts"
     printf '  scan distinct ports: %s\n' "$scan_ports"
     printf '  scan window seconds: %s\n' "$scan_window"
+    printf '  per-source ML alert limit: %s per %s seconds\n' \
+        "$source_alert_limit" "$source_alert_window"
 
     if [[ "${demo_hosts_only,,}" =~ ^(true|1|yes|on)$ && -z "$demo_hosts" ]]; then
         printf 'WARNING: demo-hosts-only is enabled but the allowlist is empty; live capture will be filtered to no demo hosts.\n' >&2

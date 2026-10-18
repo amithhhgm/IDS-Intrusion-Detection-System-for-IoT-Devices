@@ -10,6 +10,7 @@ import time
 import json
 import logging
 import os
+import re
 import hashlib
 import hmac
 from collections import OrderedDict, deque
@@ -37,7 +38,8 @@ import sys; sys.path.insert(0, str(ROOT))
 
 from config import (
     LIVE_CAPTURE_ALLOWLIST, LIVE_CAPTURE_BPF, LIVE_CAPTURE_BROADCAST_CIDRS,
-    LIVE_CAPTURE_DENYLIST, LIVE_CAPTURE_DROP_PUBLIC, LIVE_CAPTURE_MODE,
+    LIVE_CAPTURE_DENYLIST, LIVE_CAPTURE_DROP_PUBLIC,
+    LIVE_CAPTURE_PROMISCUOUS, LIVE_CAPTURE_MODE,
     LIVE_DEMO_HOSTS, LIVE_DEMO_HOSTS_ONLY, LIVE_CAPTURE_SOURCE_IP_WINDOWS,
     LIVE_OOD_THRESHOLD, LIVE_SOURCE_WINDOW_PACKETS, LIVE_SOURCE_WINDOW_SECONDS,
     LIVE_SCAN_DISTINCT_HOSTS, LIVE_SCAN_DISTINCT_PORTS, LIVE_SCAN_WINDOW_SECONDS,
@@ -201,6 +203,15 @@ def verify_dashboard_password(password: str, configured_hash: Optional[str]) -> 
         return False
     candidate = hashlib.sha256(password.encode("utf-8")).hexdigest()
     return hmac.compare_digest(candidate, configured_hash)
+
+
+def validate_dashboard_password_configuration(configured_hash: Optional[str]) -> None:
+    if not configured_hash:
+        raise ValueError("Dashboard authentication is not configured.")
+    if re.fullmatch(r"[0-9a-fA-F]{64}", configured_hash) is None:
+        raise ValueError("Dashboard password hash must be a 64-character SHA-256 hex digest.")
+    if configured_hash.lower() in WEAK_DASHBOARD_PASSWORD_DIGESTS:
+        raise ValueError("A weak or default dashboard password hash is not allowed.")
 
 
 def login_attempts_locked_out(failures: list[float], now: Optional[float] = None) -> bool:
@@ -892,6 +903,14 @@ def enrich_alert(
 # ── Main app ─────────────────────────────────────────────────────
 def main():
     configure_json_logging(ROOT / "logs")
+    try:
+        validate_dashboard_password_configuration(
+            os.getenv("XAI_IDS_DASHBOARD_PASSWORD_HASH")
+        )
+    except ValueError as exc:
+        logger.error("dashboard_startup_refused", extra={"event": "startup_refused"})
+        st.error(str(exc))
+        return
     inject_css()
     init_state()
     if not require_dashboard_login():
@@ -953,6 +972,7 @@ def main():
                 denylist=LIVE_CAPTURE_DENYLIST,
                 broadcast_cidrs=LIVE_CAPTURE_BROADCAST_CIDRS,
                 drop_public=drop_public,
+                capture_promiscuous=LIVE_CAPTURE_PROMISCUOUS,
                 demo_hosts_only=demo_hosts_only,
                 demo_hosts=demo_hosts_text,
                 ood_threshold=ood_threshold,
@@ -1002,7 +1022,8 @@ def main():
                 demo_hosts_only, demo_hosts_text, source_ip_windows,
                 source_window_packets, source_window_seconds,
                 LIVE_SCAN_DISTINCT_HOSTS, LIVE_SCAN_DISTINCT_PORTS,
-                LIVE_SCAN_WINDOW_SECONDS, LIVE_SOURCE_ALERT_RATE_LIMIT,
+                LIVE_SCAN_WINDOW_SECONDS, LIVE_CAPTURE_PROMISCUOUS,
+                LIVE_SOURCE_ALERT_RATE_LIMIT,
                 LIVE_SOURCE_ALERT_WINDOW_SECONDS,
             )
             capture = st.session_state.get("live_capture")
@@ -1014,6 +1035,7 @@ def main():
                     flow_timeout,
                     bpf_filter=bpf_filter,
                     address_filter=address_filter,
+                    promiscuous=LIVE_CAPTURE_PROMISCUOUS,
                     source_ip_windows=source_ip_windows,
                     source_window_packets=source_window_packets,
                     source_window_seconds=source_window_seconds,

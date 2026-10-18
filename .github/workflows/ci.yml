@@ -15,10 +15,11 @@ jobs:
           python-version: "3.11"
           cache: pip
           cache-dependency-path: |
-            requirements.txt
-            requirements-service.txt
+            requirements-lock.txt
       - name: Install dependencies
-        run: python -m pip install -r requirements.txt
+        run: python -m pip install -r requirements-lock.txt
+      - name: Check shell syntax
+        run: bash -n scripts/*.sh
       - name: Compile Python sources
         run: python -m py_compile $(find . -maxdepth 1 -name '*.py' -print) $(find dashboard data models xai -name '*.py' -print)
       - name: Run tests

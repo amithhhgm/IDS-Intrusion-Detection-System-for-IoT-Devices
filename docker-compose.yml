@@ -11,6 +11,16 @@ services:
       XAI_IDS_RATE_LIMIT_REQUESTS: ${XAI_IDS_RATE_LIMIT_REQUESTS:-30}
       XAI_IDS_RATE_LIMIT_WINDOW_SECONDS: ${XAI_IDS_RATE_LIMIT_WINDOW_SECONDS:-60}
       XAI_IDS_MAX_REQUEST_BYTES: ${XAI_IDS_MAX_REQUEST_BYTES:-16384}
+      XAI_IDS_CAPTURE_STATUS_PATH: /run/xai-ids/capture_status.json
+    volumes:
+      - ./saved_models:/app/saved_models:ro
+      - capture_status:/run/xai-ids
+    read_only: true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp
+      - /app/logs
     expose:
       - "8000"
     healthcheck:
@@ -28,20 +38,42 @@ services:
     command: ["streamlit", "run", "dashboard/app.py", "--server.address=0.0.0.0", "--server.port=8501"]
     environment:
       XAI_IDS_DASHBOARD_PASSWORD_HASH: ${XAI_IDS_DASHBOARD_PASSWORD_HASH:?Set XAI_IDS_DASHBOARD_PASSWORD_HASH}
+      XAI_IDS_CAPTURE_STATUS_PATH: /run/xai-ids/capture_status.json
       XAI_IDS_LOG_LEVEL: ${XAI_IDS_LOG_LEVEL:-INFO}
       XAI_IDS_CAPTURE_BPF: ${XAI_IDS_CAPTURE_BPF:-}
+      XAI_IDS_CAPTURE_INTERFACE: ${XAI_IDS_CAPTURE_INTERFACE:-}
+      XAI_IDS_CAPTURE_PROMISCUOUS: ${XAI_IDS_CAPTURE_PROMISCUOUS:-false}
       XAI_IDS_CAPTURE_ALLOWLIST: ${XAI_IDS_CAPTURE_ALLOWLIST:-}
       XAI_IDS_CAPTURE_DENYLIST: ${XAI_IDS_CAPTURE_DENYLIST:-}
       XAI_IDS_CAPTURE_BROADCAST_CIDRS: ${XAI_IDS_CAPTURE_BROADCAST_CIDRS:-255.255.255.255/32}
-      XAI_IDS_DROP_PUBLIC: ${XAI_IDS_DROP_PUBLIC:-false}
+      XAI_IDS_DROP_PUBLIC: ${XAI_IDS_DROP_PUBLIC:-true}
+      XAI_IDS_DEMO_HOSTS_ONLY: ${XAI_IDS_DEMO_HOSTS_ONLY:-true}
       XAI_IDS_SOURCE_IP_WINDOWS: ${XAI_IDS_SOURCE_IP_WINDOWS:-false}
       XAI_IDS_SOURCE_WINDOW_PACKETS: ${XAI_IDS_SOURCE_WINDOW_PACKETS:-10}
       XAI_IDS_SOURCE_WINDOW_SECONDS: ${XAI_IDS_SOURCE_WINDOW_SECONDS:-2.0}
       XAI_IDS_SCAN_DISTINCT_HOSTS: ${XAI_IDS_SCAN_DISTINCT_HOSTS:-5}
       XAI_IDS_SCAN_DISTINCT_PORTS: ${XAI_IDS_SCAN_DISTINCT_PORTS:-10}
       XAI_IDS_SCAN_WINDOW_SECONDS: ${XAI_IDS_SCAN_WINDOW_SECONDS:-2.0}
+      XAI_IDS_SOURCE_ALERT_RATE_LIMIT: ${XAI_IDS_SOURCE_ALERT_RATE_LIMIT:-20}
+      XAI_IDS_SOURCE_ALERT_WINDOW_SECONDS: ${XAI_IDS_SOURCE_ALERT_WINDOW_SECONDS:-60.0}
+      XAI_IDS_CAPTURE_STALL_SECONDS: ${XAI_IDS_CAPTURE_STALL_SECONDS:-30}
       XAI_IDS_DEMO_HOSTS: ${XAI_IDS_DEMO_HOSTS:-}
       XAI_IDS_OOD_THRESHOLD: ${XAI_IDS_OOD_THRESHOLD:-0.10}
+    volumes:
+      - ./saved_models:/app/saved_models:ro
+      - capture_status:/run/xai-ids
+      - dashboard_data:/app/logs
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_RAW
+    tmpfs:
+      - /tmp
+      - /app/raw_data
+      - /app/processed
+      - /app/results
+      - /app/reports
     expose:
       - "8501"
     depends_on:
@@ -79,3 +111,5 @@ services:
 volumes:
   caddy_data:
   caddy_config:
+  capture_status:
+  dashboard_data:

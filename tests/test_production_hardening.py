@@ -45,6 +45,7 @@ def test_live_config_accepts_valid_fake_values():
         ("flow_timeout", float("inf"), "between 5 and 3600"),
         ("scan_distinct_hosts", 0, "between 1 and 1000"),
         ("drop_public", "true", "must be a boolean"),
+        ("capture_promiscuous", "false", "must be a boolean"),
     ],
 )
 def test_live_config_rejects_invalid_values(field, value, message):
@@ -257,8 +258,8 @@ def test_capture_restarts_after_failure_and_stops_gracefully(monkeypatch):
     )
     calls = []
 
-    def fake_sniff(**_kwargs):
-        calls.append(1)
+    def fake_sniff(**kwargs):
+        calls.append(kwargs)
         if len(calls) == 1:
             raise OSError("simulated capture failure")
         capture._stop.set()
@@ -269,6 +270,7 @@ def test_capture_restarts_after_failure_and_stops_gracefully(monkeypatch):
     capture.stop()
 
     assert len(calls) >= 2
+    assert all(call["promisc"] is False for call in calls)
     assert capture.restart_count == 1
     assert not capture.running
 
