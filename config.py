@@ -1,6 +1,7 @@
 """XAI-IDS: Central Configuration — all hyperparameters, paths, settings."""
 import os
 from pathlib import Path
+import math
 
 ROOT = Path(__file__).parent
 DATA_DIR   = ROOT / "raw_data"
@@ -85,31 +86,65 @@ LLM = {"model": os.getenv("GEMINI_MODEL", "gemini-3.8-flash"), "max_tokens": 300
 DASHBOARD = {"port": 8501, "refresh_interval": 2, "max_alerts": 100}
 
 # ── Live capture safety controls ──────────────────────────────────
+LIVE_CONFIG_ERRORS: list[str] = []
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    LIVE_CONFIG_ERRORS.append(f"{name} must be a boolean (true/false)")
+    return default
+
+
+def _env_int(name: str, default: int) -> int:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        LIVE_CONFIG_ERRORS.append(f"{name} must be an integer")
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    try:
+        parsed = float(value)
+    except ValueError:
+        LIVE_CONFIG_ERRORS.append(f"{name} must be a number")
+        return default
+    if not math.isfinite(parsed):
+        LIVE_CONFIG_ERRORS.append(f"{name} must be finite")
+        return default
+    return parsed
+
+
 LIVE_CAPTURE_BPF = os.getenv("XAI_IDS_CAPTURE_BPF", "").strip()
 LIVE_CAPTURE_ALLOWLIST = os.getenv("XAI_IDS_CAPTURE_ALLOWLIST", "")
 LIVE_CAPTURE_DENYLIST = os.getenv("XAI_IDS_CAPTURE_DENYLIST", "")
 LIVE_CAPTURE_BROADCAST_CIDRS = os.getenv(
     "XAI_IDS_CAPTURE_BROADCAST_CIDRS", "255.255.255.255/32"
 )
-LIVE_CAPTURE_DROP_PUBLIC = os.getenv("XAI_IDS_DROP_PUBLIC", "true").lower() in {
-    "1", "true", "yes", "on"
-}
-LIVE_CAPTURE_MODE = os.getenv("XAI_IDS_LIVE_CAPTURE_MODE", "false").lower() in {
-    "1", "true", "yes", "on"
-}
-LIVE_CAPTURE_SOURCE_IP_WINDOWS = os.getenv(
-    "XAI_IDS_SOURCE_IP_WINDOWS", "false"
-).lower() in {"1", "true", "yes", "on"}
-LIVE_SOURCE_WINDOW_PACKETS = int(os.getenv("XAI_IDS_SOURCE_WINDOW_PACKETS", "10"))
-LIVE_SOURCE_WINDOW_SECONDS = float(os.getenv("XAI_IDS_SOURCE_WINDOW_SECONDS", "2.0"))
-LIVE_SCAN_DISTINCT_HOSTS = int(os.getenv("XAI_IDS_SCAN_DISTINCT_HOSTS", "5"))
-LIVE_SCAN_DISTINCT_PORTS = int(os.getenv("XAI_IDS_SCAN_DISTINCT_PORTS", "10"))
-LIVE_SCAN_WINDOW_SECONDS = float(os.getenv("XAI_IDS_SCAN_WINDOW_SECONDS", "2.0"))
+LIVE_CAPTURE_DROP_PUBLIC = _env_bool("XAI_IDS_DROP_PUBLIC", True)
+LIVE_CAPTURE_MODE = _env_bool("XAI_IDS_LIVE_CAPTURE_MODE", False)
+LIVE_CAPTURE_SOURCE_IP_WINDOWS = _env_bool("XAI_IDS_SOURCE_IP_WINDOWS", False)
+LIVE_SOURCE_WINDOW_PACKETS = _env_int("XAI_IDS_SOURCE_WINDOW_PACKETS", 10)
+LIVE_SOURCE_WINDOW_SECONDS = _env_float("XAI_IDS_SOURCE_WINDOW_SECONDS", 2.0)
+LIVE_SCAN_DISTINCT_HOSTS = _env_int("XAI_IDS_SCAN_DISTINCT_HOSTS", 5)
+LIVE_SCAN_DISTINCT_PORTS = _env_int("XAI_IDS_SCAN_DISTINCT_PORTS", 10)
+LIVE_SCAN_WINDOW_SECONDS = _env_float("XAI_IDS_SCAN_WINDOW_SECONDS", 2.0)
 LIVE_DEMO_HOSTS = os.getenv("XAI_IDS_DEMO_HOSTS", "")
-LIVE_DEMO_HOSTS_ONLY = os.getenv("XAI_IDS_DEMO_HOSTS_ONLY", "true").lower() in {
-    "1", "true", "yes", "on"
-}
-LIVE_OOD_THRESHOLD = float(os.getenv("XAI_IDS_OOD_THRESHOLD", "0.10"))
+LIVE_DEMO_HOSTS_ONLY = _env_bool("XAI_IDS_DEMO_HOSTS_ONLY", True)
+LIVE_OOD_THRESHOLD = _env_float("XAI_IDS_OOD_THRESHOLD", 0.10)
 
 # ── Real CICIOT2023 taxonomy (34 classes: Normal + 33 attack types) ──
 # Matches the actual folder structure found in the official CICIOT2023

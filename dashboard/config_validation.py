@@ -1,0 +1,86 @@
+"""Validation for live-capture settings before packet capture can start."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+from config import LIVE_CONFIG_ERRORS
+from dashboard.traffic_safety import parse_demo_hosts, parse_networks
+
+
+def validate_live_capture_settings(
+    *,
+    interface: Any,
+    flow_timeout: Any,
+    bpf_filter: Any,
+    allowlist: Any,
+    denylist: Any,
+    broadcast_cidrs: Any,
+    drop_public: Any,
+    demo_hosts_only: Any,
+    demo_hosts: Any,
+    ood_threshold: Any,
+    source_ip_windows: Any,
+    source_window_packets: Any,
+    source_window_seconds: Any,
+    scan_distinct_hosts: Any,
+    scan_distinct_ports: Any,
+    scan_window_seconds: Any,
+) -> list[str]:
+    """Return clear validation errors; an empty list means settings are safe to use."""
+    errors = list(LIVE_CONFIG_ERRORS)
+
+    if not isinstance(interface, str) or not interface.strip():
+        errors.append("Capture interface must be a non-empty string")
+    if not isinstance(bpf_filter, str):
+        errors.append("BPF filter must be a string")
+
+    for name, value in (
+        ("Drop public endpoints", drop_public),
+        ("Demo hosts only", demo_hosts_only),
+        ("Source-IP windowing", source_ip_windows),
+    ):
+        if not isinstance(value, bool):
+            errors.append(f"{name} must be a boolean")
+
+    for name, value, minimum, maximum in (
+        ("Flow timeout", flow_timeout, 5.0, 3600.0),
+        ("OOD threshold", ood_threshold, 0.0, 1.0),
+        ("Source window seconds", source_window_seconds, 0.1, 60.0),
+        ("Scan window seconds", scan_window_seconds, 0.1, 60.0),
+    ):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            errors.append(f"{name} must be numeric")
+        elif not math.isfinite(value) or not minimum <= value <= maximum:
+            errors.append(f"{name} must be between {minimum:g} and {maximum:g}")
+
+    for name, value, minimum, maximum in (
+        ("Source window packet count", source_window_packets, 1, 1000),
+        ("Distinct host threshold", scan_distinct_hosts, 1, 1000),
+        ("Distinct port threshold", scan_distinct_ports, 1, 65535),
+    ):
+        if isinstance(value, bool) or not isinstance(value, int):
+            errors.append(f"{name} must be an integer")
+        elif not minimum <= value <= maximum:
+            errors.append(f"{name} must be between {minimum} and {maximum}")
+
+    for name, value in (
+        ("Capture allowlist", allowlist),
+        ("Capture denylist", denylist),
+        ("Broadcast CIDRs", broadcast_cidrs),
+    ):
+        try:
+            parse_networks(value)
+        except (TypeError, ValueError) as exc:
+            errors.append(f"{name} contains an invalid IP address or CIDR: {exc}")
+
+    try:
+        parsed_demo_hosts = parse_demo_hosts(demo_hosts)
+    except (TypeError, ValueError) as exc:
+        errors.append(f"Demo hosts must be individual IP addresses: {exc}")
+    else:
+        if demo_hosts_only and not parsed_demo_hosts:
+            errors.append("Demo-hosts-only is enabled but no demo host IPs are configured")
+
+    return list(dict.fromkeys(errors))

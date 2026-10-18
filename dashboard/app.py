@@ -874,6 +874,35 @@ def main():
         llm_exp  = st.session_state["llm_exp"]
         new_alerts = []
         if live_mode:
+            from dashboard.config_validation import validate_live_capture_settings
+
+            config_errors = validate_live_capture_settings(
+                interface=interface,
+                flow_timeout=flow_timeout,
+                bpf_filter=bpf_filter,
+                allowlist=LIVE_CAPTURE_ALLOWLIST,
+                denylist=LIVE_CAPTURE_DENYLIST,
+                broadcast_cidrs=LIVE_CAPTURE_BROADCAST_CIDRS,
+                drop_public=drop_public,
+                demo_hosts_only=demo_hosts_only,
+                demo_hosts=demo_hosts_text,
+                ood_threshold=ood_threshold,
+                source_ip_windows=source_ip_windows,
+                source_window_packets=source_window_packets,
+                source_window_seconds=source_window_seconds,
+                scan_distinct_hosts=LIVE_SCAN_DISTINCT_HOSTS,
+                scan_distinct_ports=LIVE_SCAN_DISTINCT_PORTS,
+                scan_window_seconds=LIVE_SCAN_WINDOW_SECONDS,
+            )
+            if config_errors:
+                st.error("Live capture refused because its configuration is invalid:\n- "
+                         + "\n- ".join(config_errors))
+                previous_capture = st.session_state.get("live_capture")
+                if previous_capture is not None:
+                    previous_capture.stop()
+                    st.session_state["live_capture"] = None
+                    st.session_state["live_capture_config"] = None
+        if live_mode and not config_errors:
             from dashboard.live_capture import LivePacketCapture
 
             allowlist = parse_networks(LIVE_CAPTURE_ALLOWLIST)
