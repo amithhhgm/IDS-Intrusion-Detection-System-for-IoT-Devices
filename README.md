@@ -364,22 +364,27 @@ and accepted IP packets so a zero-flow result is visible. Stress requires at
 least 50 flows and zero shown ML attack or rule alerts. Neither result proves
 the laptop was idle; verify the capture conditions yourself.
 
-In the prior five-minute run, the report did not include ARP or accepted-IP
-counts, so the roughly 84 packets not assigned to the public/multicast/link-local
-drop counters cannot be classified retrospectively. No completed flow reached
-the classifier in that report. Scapy also emitted 60 warnings of the form
-`Socket <L2ListenSocket ...> failed with 'proto'. It was closed.` Scapy logs
-these when its receive/session loop catches an exception and closes that
-socket; the warning is not evidence of a truncated packet, but packets on a
-closed socket may be missed until capture resumes. This is a receive/dissection
-warning, not a failure to open the capture socket, so the capture socket setup
-was not changed. The new report records ARP and accepted-IP counts for
-diagnosis.
+Earlier five-minute reports did not include a complete per-reason packet
+account, so the residual packets cannot be classified retrospectively. New
+reports distinguish accepted packets from mutually exclusive drop reasons:
+allowlist miss, denylist, broadcast, demo-hosts-only, public, multicast,
+link-local, invalid address, non-IP, packet-processing error, and other filter
+rejection. Their sum must equal callback-visible packets captured minus
+accepted packets. BPF filtering happens before Scapy's callback, so the BPF
+drop counter is shown as zero and cannot represent kernel/libpcap drops; it is
+not included in the callback-visible denominator.
+
+The prior Scapy warning text was
+`Socket <L2ListenSocket ...> failed with 'proto'. It was closed.` A packet
+`'proto'` alone does not identify the exception type or the frame that caused
+it, and does not prove truncation. Compare interface RX-counter deltas with
+Scapy callback counts during diagnosis; they may differ because of filtering,
+packet direction, and driver accounting.
 
 The live sidebar's **Capture diagnostics** expander is read-only and reports
-packets captured, multicast/link-local/public/demo-host/BPF drops, ARP packets,
-IP flows built, flows withheld, and rule alerts. The BPF drop count cannot be
-observed exactly after packets are discarded in the capture backend/kernel.
+the same per-reason callback-visible packet counters, accepted packets, ARP
+packets, IP flows built, flows withheld, and rule alerts. BPF drops are not
+observable exactly after packets are discarded in the capture backend/kernel.
 Alerts are retained in `logs/alerts.sqlite` up to the configured 10,000-row
 limit; the dashboard provides JSON and CSV exports. Withheld-flow metadata is
 written to a size-capped rotating JSONL audit file, without packet payloads.

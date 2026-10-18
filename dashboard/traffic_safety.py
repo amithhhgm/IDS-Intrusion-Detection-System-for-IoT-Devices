@@ -64,33 +64,60 @@ def flow_is_allowed(
     demo_hosts: tuple = (),
 ) -> bool:
     """Apply endpoint, special-address, public-address, and demo-host policy."""
+    return flow_filter_reason(
+        source_ip,
+        dest_ip,
+        allowlist=allowlist,
+        denylist=denylist,
+        broadcast_networks=broadcast_networks,
+        drop_public=drop_public,
+        demo_only=demo_only,
+        demo_hosts=demo_hosts,
+    ) is None
+
+
+def flow_filter_reason(
+    source_ip: str,
+    dest_ip: str,
+    *,
+    allowlist: tuple = (),
+    denylist: tuple = (),
+    broadcast_networks: tuple = (),
+    drop_public: bool = False,
+    demo_only: bool = False,
+    demo_hosts: tuple = (),
+) -> str | None:
+    """Return the first address-policy reason that rejects a flow."""
     try:
         source = ipaddress.ip_address(source_ip)
         destination = ipaddress.ip_address(dest_ip)
     except ValueError:
-        return False
+        return "invalid_address"
 
     endpoints = (source, destination)
+    if any(address.is_multicast for address in endpoints):
+        return "multicast"
+    if any(address.is_link_local for address in endpoints):
+        return "link_local"
     if any(
-        address.is_multicast
-        or address.is_link_local
-        or address == ipaddress.ip_address("255.255.255.255")
+        address == ipaddress.ip_address("255.255.255.255")
         or _matches_any(address, broadcast_networks)
-        or _matches_any(address, denylist)
         for address in endpoints
     ):
-        return False
+        return "broadcast"
+    if any(_matches_any(address, denylist) for address in endpoints):
+        return "denylist"
 
     if drop_public and any(address.is_global for address in endpoints):
-        return False
+        return "public"
     if allowlist and not any(_matches_any(address, allowlist) for address in endpoints):
-        return False
+        return "allowlist_miss"
     if demo_only and (
         not demo_hosts
         or not any(_matches_any(address, demo_hosts) for address in endpoints)
     ):
-        return False
-    return True
+        return "demo_hosts_only"
+    return None
 
 
 def is_impossible_network_label(

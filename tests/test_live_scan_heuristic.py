@@ -421,3 +421,63 @@ def test_benign_calibration_flushes_and_processes_open_flows():
     assert processed_rules == []
     assert capture.metrics["ip_flows_built"] == 1
     assert capture.assembler.flows == {}
+
+
+def test_packet_drop_counters_account_for_every_callback_packet(monkeypatch):
+    from scapy.all import Ether, IP, Raw, TCP
+
+    from dashboard.traffic_safety import flow_filter_reason
+
+    allowlist = (ipaddress.ip_network("192.168.1.0/24"),)
+    denylist = (ipaddress.ip_network("192.168.1.50/32"),)
+    demo_hosts = (ipaddress.ip_network("192.168.1.37/32"),)
+    settings = {
+        "allowlist": allowlist,
+        "denylist": denylist,
+        "drop_public": True,
+        "demo_only": True,
+        "demo_hosts": demo_hosts,
+    }
+    capture = LivePacketCapture(
+        interface="lo",
+        address_filter=lambda source, dest: flow_is_allowed(
+            source, dest, **settings
+        ),
+        address_filter_reason=lambda source, dest: flow_filter_reason(
+            source, dest, **settings
+        ),
+    )
+
+    def frame(source, destination):
+        return Ether() / IP(src=source, dst=destination) / TCP(dport=443)
+
+    frames = [
+        frame("192.168.1.37", "192.168.1.10"),
+        frame("192.168.1.37", "8.8.8.8"),
+        frame("10.0.0.1", "10.0.0.2"),
+        frame("192.168.1.37", "192.168.1.50"),
+        frame("192.168.1.37", "255.255.255.255"),
+        frame("192.168.1.37", "224.0.0.251"),
+        frame("169.254.1.8", "192.168.1.10"),
+        frame("192.168.1.20", "192.168.1.21"),
+        Ether() / Raw(load=b"not an IP packet"),
+    ]
+    for frame_packet in frames:
+        capture._on_packet(frame_packet)
+
+    drops = sum(
+        value for name, value in capture.metrics.items()
+        if name.startswith("packets_dropped_")
+    )
+    assert capture.metrics["packets_captured"] == len(frames)
+    assert capture.metrics["packets_accepted"] == 1
+    assert drops == capture.metrics["packets_captured"] - capture.metrics["packets_accepted"]
+    assert capture.metrics["packets_dropped_allowlist_miss"] == 1
+    assert capture.metrics["packets_dropped_denylist"] == 1
+    assert capture.metrics["packets_dropped_broadcast"] == 1
+    assert capture.metrics["packets_dropped_demo_hosts"] == 1
+    assert capture.metrics["packets_dropped_public"] == 1
+    assert capture.metrics["packets_dropped_multicast"] == 1
+    assert capture.metrics["packets_dropped_link_local"] == 1
+    assert capture.metrics["packets_dropped_non_ip"] == 1
+    assert capture.metrics["packets_dropped_bpf"] == 0

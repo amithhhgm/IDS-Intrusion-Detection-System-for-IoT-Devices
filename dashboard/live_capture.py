@@ -559,6 +559,7 @@ class LivePacketCapture:
         flow_timeout: float = 60.0,
         bpf_filter: str = "",
         address_filter: Optional[Callable[[str, str], bool]] = None,
+        address_filter_reason: Optional[Callable[[str, str], Optional[str]]] = None,
         source_ip_windows: bool = False,
         source_window_packets: int = 10,
         source_window_seconds: float = 2.0,
@@ -587,6 +588,7 @@ class LivePacketCapture:
         self.bpf_filter = bpf_filter.strip()
         self.promiscuous = promiscuous
         self.address_filter = address_filter
+        self.address_filter_reason = address_filter_reason
         self.scan_heuristic = ScanHeuristic(
             distinct_hosts=scan_distinct_hosts,
             distinct_ports=scan_distinct_ports,
@@ -595,7 +597,15 @@ class LivePacketCapture:
         )
         self.metrics: dict[str, int] = {
             "packets_captured": 0,
+            "packets_accepted": 0,
             "ip_packets_passed_filters": 0,
+            "packets_dropped_allowlist_miss": 0,
+            "packets_dropped_denylist": 0,
+            "packets_dropped_broadcast": 0,
+            "packets_dropped_filter_other": 0,
+            "packets_dropped_invalid_address": 0,
+            "packets_dropped_processing_error": 0,
+            "packets_dropped_non_ip": 0,
             "packets_dropped_multicast": 0,
             "packets_dropped_link_local": 0,
             "packets_dropped_public": 0,
@@ -695,19 +705,80 @@ class LivePacketCapture:
             self.running = False
 
     def _on_packet(self, packet: Any) -> None:
-        arp_info = _arp_who_has_request(packet)
-        if arp_info is not None:
-            sender_ip, sender_mac, target_ip, timestamp = arp_info
+        with self._lock:
+            self.metrics["packets_captured"] += 1
+
+        from scapy.layers.l2 import ARP
+
+        try:
+            arp_layer = packet.getlayer(ARP)
+        except AttributeError:
+            arp_layer = None
+        if arp_layer is not None:
+            sender_ip = str(getattr(arp_layer, "psrc", "0.0.0.0") or "0.0.0.0")
+            target_ip = str(getattr(arp_layer, "pdst", "0.0.0.0") or "0.0.0.0")
             with self._lock:
                 self.metrics["arp_packets_seen"] += 1
-                self.metrics["packets_captured"] += 1
-                self.last_packet_time = timestamp
-            if self.arp_allowlist or self.arp_denylist or self.arp_broadcast_networks or self.arp_drop_public or self.arp_demo_only:
-                from dashboard.traffic_safety import flow_is_allowed
+                self.last_packet_time = float(getattr(packet, "time", time.time()))
+            if not self._address_pair_allowed(
+                sender_ip,
+                target_ip,
+                demo_only=False,
+                demo_hosts=(),
+                arp=True,
+            ):
+                return
+            arp_info = _arp_who_has_request(packet)
+            if arp_info is not None:
+                sender_ip, sender_mac, target_ip, timestamp = arp_info
+                rule_alert = self.scan_heuristic.process_arp_request(
+                    sender_ip, sender_mac, target_ip, timestamp
+                )
+                if rule_alert is not None:
+                    self._queue_rule_alert(rule_alert)
+            with self._lock:
+                self.metrics["packets_accepted"] += 1
+            return
 
-                allowed = flow_is_allowed(
-                    sender_ip,
-                    target_ip,
+        record = packet_to_record(packet)
+        if record is None:
+            with self._lock:
+                self.metrics["packets_dropped_non_ip"] += 1
+            return
+        with self._lock:
+            self.last_packet_time = record.timestamp
+        if not self._address_pair_allowed(
+            record.src,
+            record.dst,
+            demo_only=self.arp_demo_only,
+            demo_hosts=self.arp_demo_hosts,
+        ):
+            return
+        rule_alert = self.scan_heuristic.process(record)
+        if rule_alert is not None:
+            self._queue_rule_alert(rule_alert)
+        queued = self.assembler.add_packet(record)
+        self._queue(queued)
+        with self._lock:
+            self.metrics["packets_accepted"] += 1
+            self.metrics["ip_packets_passed_filters"] += 1
+
+    def _address_pair_allowed(
+        self,
+        source: str,
+        destination: str,
+        *,
+        demo_only: bool,
+        demo_hosts: tuple,
+        arp: bool = False,
+    ) -> bool:
+        try:
+            if arp:
+                from dashboard.traffic_safety import flow_filter_reason
+
+                reason = flow_filter_reason(
+                    source,
+                    destination,
                     allowlist=self.arp_allowlist,
                     denylist=self.arp_denylist,
                     broadcast_networks=self.arp_broadcast_networks,
@@ -715,64 +786,79 @@ class LivePacketCapture:
                     demo_only=False,
                     demo_hosts=(),
                 )
-                if not allowed:
-                    return
-            rule_alert = self.scan_heuristic.process_arp_request(sender_ip, sender_mac, target_ip, timestamp)
-            if rule_alert is not None:
-                self._queue_rule_alert(rule_alert)
-            return
-
-        record = packet_to_record(packet)
-        if record is None:
-            return
-        with self._lock:
-            self.metrics["packets_captured"] += 1
-            self.last_packet_time = record.timestamp
-        try:
-            source = record.src
-            dest = record.dst
-            if source.startswith("224.") or source.startswith("239.") or source.startswith("ff"):
-                with self._lock:
-                    self.metrics["packets_dropped_multicast"] += 1
-                    return
-            if any(ipaddress.ip_address(part).is_multicast for part in (source, dest)):
-                with self._lock:
-                    self.metrics["packets_dropped_multicast"] += 1
-                    return
-            if any(ipaddress.ip_address(part).is_link_local for part in (source, dest)):
-                with self._lock:
-                    self.metrics["packets_dropped_link_local"] += 1
-                    return
-            if self.address_filter is not None and not self.address_filter(source, dest):
-                for part in (source, dest):
-                    try:
-                        addr = ipaddress.ip_address(part)
-                    except ValueError:
-                        continue
-                    if addr.is_global and self.arp_drop_public:
-                        with self._lock:
-                            self.metrics["packets_dropped_public"] += 1
-                        return
-                    if self.arp_demo_only:
-                        with self._lock:
-                            self.metrics["packets_dropped_demo_hosts"] += 1
-                        return
-                return
+                allowed = reason is None
+            else:
+                reason = (
+                    self.address_filter_reason(source, destination)
+                    if self.address_filter_reason is not None else None
+                )
+                allowed = (
+                    self.address_filter(source, destination)
+                    if self.address_filter is not None else reason is None
+                )
         except (ValueError, TypeError) as exc:
             self.error = f"Live packet address validation failed; packet withheld: {exc}"
             logger.warning("packet_validation_failed", extra={"event": "packet_withheld"})
-            return
+            reason = "invalid_address"
+            allowed = False
         except Exception as exc:
             self.error = f"Live packet filtering failed; packet withheld: {exc}"
             logger.exception("packet_filter_failed", extra={"event": "packet_withheld"})
-            return
-        rule_alert = self.scan_heuristic.process(record)
-        if rule_alert is not None:
-            self._queue_rule_alert(rule_alert)
+            reason = "filter_other"
+            allowed = False
+        if allowed:
+            return True
+        if reason is None:
+            reason = self._fallback_policy_reason(
+                source, destination, demo_only=demo_only, demo_hosts=demo_hosts
+            )
+        self._count_packet_drop(reason)
+        return False
+
+    def _fallback_policy_reason(
+        self,
+        source: str,
+        destination: str,
+        *,
+        demo_only: bool,
+        demo_hosts: tuple,
+    ) -> str:
+        endpoints = (source, destination)
+        try:
+            addresses = tuple(ipaddress.ip_address(value) for value in endpoints)
+        except ValueError:
+            return "invalid_address"
+        if any(address.is_multicast for address in addresses):
+            return "multicast"
+        if any(address.is_link_local for address in addresses):
+            return "link_local"
+        if any(address == ipaddress.ip_address("255.255.255.255") for address in addresses):
+            return "broadcast"
+        if self.arp_drop_public and any(address.is_global for address in addresses):
+            return "public"
+        if demo_only and not any(
+            address.version == network.version and address in network
+            for address in addresses for network in demo_hosts
+        ):
+            return "demo_hosts_only"
+        return "filter_other"
+
+    def _count_packet_drop(self, reason: str) -> None:
+        metric = {
+            "allowlist_miss": "packets_dropped_allowlist_miss",
+            "denylist": "packets_dropped_denylist",
+            "broadcast": "packets_dropped_broadcast",
+            "demo_hosts_only": "packets_dropped_demo_hosts",
+            "public": "packets_dropped_public",
+            "multicast": "packets_dropped_multicast",
+            "link_local": "packets_dropped_link_local",
+            "invalid_address": "packets_dropped_invalid_address",
+            "filter_other": "packets_dropped_filter_other",
+            "processing_error": "packets_dropped_processing_error",
+            "non_ip": "packets_dropped_non_ip",
+        }.get(reason, "packets_dropped_filter_other")
         with self._lock:
-            self.metrics["ip_packets_passed_filters"] += 1
-        queued = self.assembler.add_packet(record)
-        self._queue(queued)
+            self.metrics[metric] += 1
 
     def _queue(self, flows: list[Flow]) -> None:
         if flows:

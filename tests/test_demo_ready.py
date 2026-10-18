@@ -70,6 +70,7 @@ def _run_demo_ready(
     stress_flow_count=50,
     production_packets=100,
     stress_age_hours=0,
+    packet_accounting_matches=True,
 ):
     baseline_path = project / "baseline.json"
     baseline_path.write_text(json.dumps({
@@ -81,6 +82,7 @@ def _run_demo_ready(
         "arp_packets_seen": 4,
         "ip_packets_passed_filters": 96,
         "flow_count": 0,
+        "packet_accounting_matches": packet_accounting_matches,
     }))
     stress_path = project / "stress.json"
     stress_path.write_text(json.dumps({
@@ -91,6 +93,7 @@ def _run_demo_ready(
         "minimum_flows": 50,
         "flow_count": stress_flow_count,
         "capture_error": None,
+        "packet_accounting_matches": packet_accounting_matches,
         "ml_attack_alert_count": guarded_attack_alerts,
         "shown_rule_alert_count": 0,
     }))
@@ -182,6 +185,18 @@ def test_demo_ready_requires_a_working_production_capture(tmp_path):
 
     assert result.returncode != 0
     assert "production baseline: FAILED (capture error or no packets captured)" in result.stdout
+
+
+def test_demo_ready_rejects_unreconciled_packet_counters(tmp_path):
+    project, script = _make_demo_project(tmp_path)
+
+    result = _run_demo_ready(
+        project, script, "ready", packet_accounting_matches=False
+    )
+
+    assert result.returncode != 0
+    assert "production baseline: FAILED (packet drop counters do not reconcile)" in result.stdout
+    assert "stress baseline: FAILED (packet drop counters do not reconcile)" in result.stdout
 
 
 def test_demo_ready_rejects_stale_stress_report(tmp_path):

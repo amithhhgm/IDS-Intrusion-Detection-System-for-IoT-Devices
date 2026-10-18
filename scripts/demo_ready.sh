@@ -131,6 +131,8 @@ else:
         print("production baseline: FAILED (report was not captured with production filters enabled)")
     elif production.get("capture_error") is not None or production.get("packets_captured", 0) <= 0:
         print("production baseline: FAILED (capture error or no packets captured)")
+    elif production.get("packet_accounting_matches") is not True:
+        print("production baseline: FAILED (packet drop counters do not reconcile)")
     else:
         flows = production.get("flow_count", 0)
         if flows == 0:
@@ -183,6 +185,8 @@ else:
             print(f"stress baseline: INCONCLUSIVE ({flow_count}/{minimum} minimum flows)")
         elif stress.get("capture_error") is not None:
             print("stress baseline: FAILED (capture error)")
+        elif stress.get("packet_accounting_matches") is not True:
+            print("stress baseline: FAILED (packet drop counters do not reconcile)")
         elif ml_alerts != 0 or rule_alerts != 0:
             print(f"stress baseline: FAILED (ML attack alerts={ml_alerts}, rule alerts={rule_alerts})")
         else:

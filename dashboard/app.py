@@ -49,7 +49,7 @@ from config import (
 )
 from data.schema import FEATURE_NAMES
 from dashboard.traffic_safety import (
-    flow_is_allowed, is_impossible_network_label, load_ood_guard,
+    flow_filter_reason, flow_is_allowed, is_impossible_network_label, load_ood_guard,
     parse_demo_hosts, parse_networks,
 )
 from dashboard.production import (
@@ -1023,6 +1023,18 @@ def main():
                     demo_hosts=demo_hosts,
                 )
 
+            def address_filter_reason(source_ip, dest_ip):
+                return flow_filter_reason(
+                    source_ip,
+                    dest_ip,
+                    allowlist=allowlist,
+                    denylist=denylist,
+                    broadcast_networks=broadcast_networks,
+                    drop_public=drop_public,
+                    demo_only=demo_hosts_only,
+                    demo_hosts=demo_hosts,
+                )
+
             capture_config = (
                 interface, flow_timeout, bpf_filter, drop_public,
                 demo_hosts_only, demo_hosts_text, source_ip_windows,
@@ -1041,6 +1053,7 @@ def main():
                     flow_timeout,
                     bpf_filter=bpf_filter,
                     address_filter=address_filter,
+                    address_filter_reason=address_filter_reason,
                     promiscuous=LIVE_CAPTURE_PROMISCUOUS,
                     source_ip_windows=source_ip_windows,
                     source_window_packets=source_window_packets,

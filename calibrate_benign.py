@@ -27,6 +27,7 @@ from dashboard.app import (
 )
 from dashboard.live_capture import LivePacketCapture
 from dashboard.traffic_safety import (
+    flow_filter_reason,
     flow_is_allowed,
     is_impossible_network_label,
     parse_demo_hosts,
@@ -134,11 +135,24 @@ def main():
             demo_hosts=demo_hosts,
         )
 
+    def address_filter_reason(source_ip, dest_ip):
+        return flow_filter_reason(
+            source_ip,
+            dest_ip,
+            allowlist=allowlist,
+            denylist=denylist,
+            broadcast_networks=broadcast_networks,
+            drop_public=drop_public,
+            demo_only=demo_hosts_only,
+            demo_hosts=demo_hosts,
+        )
+
     capture = LivePacketCapture(
         args.interface,
         args.flow_timeout,
         bpf_filter=args.bpf_filter,
         address_filter=address_filter,
+        address_filter_reason=address_filter_reason,
         source_ip_windows=LIVE_CAPTURE_SOURCE_IP_WINDOWS,
         source_window_packets=LIVE_SOURCE_WINDOW_PACKETS,
         source_window_seconds=LIVE_SOURCE_WINDOW_SECONDS,
@@ -313,12 +327,36 @@ def main():
         name: count / total for name, count in guarded_class_counts.items()
         if total
     }
+    packet_drop_reasons = {
+        "allowlist_miss": capture.metrics["packets_dropped_allowlist_miss"],
+        "denylist": capture.metrics["packets_dropped_denylist"],
+        "broadcast": capture.metrics["packets_dropped_broadcast"],
+        "demo_hosts_only": capture.metrics["packets_dropped_demo_hosts"],
+        "public": capture.metrics["packets_dropped_public"],
+        "multicast": capture.metrics["packets_dropped_multicast"],
+        "link_local": capture.metrics["packets_dropped_link_local"],
+        "bpf": capture.metrics["packets_dropped_bpf"],
+        "invalid_address": capture.metrics["packets_dropped_invalid_address"],
+        "non_ip": capture.metrics["packets_dropped_non_ip"],
+        "processing_error": capture.metrics["packets_dropped_processing_error"],
+        "other_filter": capture.metrics["packets_dropped_filter_other"],
+    }
+    packet_drops = sum(packet_drop_reasons.values())
+    packet_accounting_matches = (
+        packet_drops
+        == capture.metrics["packets_captured"] - capture.metrics["packets_accepted"]
+    )
     production_capture_ready = (
-        capture.metrics["packets_captured"] > 0 and capture.error is None
+        capture.metrics["packets_captured"] > 0
+        and capture.error is None
+        and packet_accounting_matches
     )
     enough_stress_flows = total >= args.minimum_flows
     stress_ready = (
-        enough_stress_flows and guarded_alerts == 0 and capture.error is None
+        enough_stress_flows
+        and guarded_alerts == 0
+        and capture.error is None
+        and packet_accounting_matches
     )
     demo_ready = stress_ready if args.stress else production_capture_ready
     generated_at = datetime.now(timezone.utc).isoformat()
@@ -350,15 +388,22 @@ def main():
         "bpf_filter": args.bpf_filter,
         "flow_count": total,
         "packets_captured": capture.metrics["packets_captured"],
+        "packets_accepted": capture.metrics["packets_accepted"],
         "ip_packets_passed_filters": capture.metrics["ip_packets_passed_filters"],
         "arp_packets_seen": capture.metrics["arp_packets_seen"],
         "flows_built": capture.metrics["ip_flows_built"],
-        "packets_dropped_by_filter": {
-            "multicast": capture.metrics["packets_dropped_multicast"],
-            "link_local": capture.metrics["packets_dropped_link_local"],
-            "public": capture.metrics["packets_dropped_public"],
-            "demo_hosts_only": capture.metrics["packets_dropped_demo_hosts"],
-            "bpf": capture.metrics["packets_dropped_bpf"],
+        "packets_dropped_by_filter": packet_drop_reasons,
+        "packet_accounting_matches": packet_accounting_matches,
+        "packet_accounting": {
+            "captured_minus_accepted": (
+                capture.metrics["packets_captured"] - capture.metrics["packets_accepted"]
+            ),
+            "sum_of_drop_reasons": packet_drops,
+            "matches": packet_accounting_matches,
+            "scope": (
+                "Scapy callback-visible packets only; kernel/BPF-rejected packets "
+                "are not observable here"
+            ),
         },
         "flows_withheld_by_reason": dict(withheld_reason_counts),
         "retained_flow_records": len(records),
