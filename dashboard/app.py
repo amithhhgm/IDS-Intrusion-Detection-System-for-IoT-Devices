@@ -12,6 +12,7 @@ import logging
 import os
 import hashlib
 import hmac
+from collections import OrderedDict, deque
 from numbers import Real
 import numpy as np
 import pandas as pd
@@ -40,6 +41,8 @@ from config import (
     LIVE_DEMO_HOSTS, LIVE_DEMO_HOSTS_ONLY, LIVE_CAPTURE_SOURCE_IP_WINDOWS,
     LIVE_OOD_THRESHOLD, LIVE_SOURCE_WINDOW_PACKETS, LIVE_SOURCE_WINDOW_SECONDS,
     LIVE_SCAN_DISTINCT_HOSTS, LIVE_SCAN_DISTINCT_PORTS, LIVE_SCAN_WINDOW_SECONDS,
+    LIVE_SOURCE_ALERT_RATE_LIMIT, LIVE_SOURCE_ALERT_WINDOW_SECONDS,
+    LIVE_CAPTURE_STALL_SECONDS,
     MODEL_DIR, RESULT_DIR, LABEL_MAP, N_CLASSES,
 )
 from data.schema import FEATURE_NAMES
@@ -53,6 +56,7 @@ from dashboard.production import (
     export_alerts,
     make_alert_id,
     persist_alert,
+    publish_capture_status,
 )
 logger = logging.getLogger("dashboard")
 LOW_CONFIDENCE_THRESHOLD = float(os.getenv("XAI_IDS_CONFIDENCE_THRESHOLD", "0.70"))
@@ -67,7 +71,11 @@ def should_hide_noisy_alert(alert: dict) -> bool:
         return False
     if alert.get("label", 0) < 0:
         return True
-    if alert.get("needs_review") or alert.get("impossible_label"):
+    if (
+        alert.get("needs_review")
+        or alert.get("impossible_label")
+        or alert.get("withheld_reason")
+    ):
         return True
     return bool(alert.get("label", 0) > 0 and alert.get("confidence", 0.0) < LOW_CONFIDENCE_THRESHOLD)
 
@@ -123,7 +131,47 @@ def dedupe_ml_alert(alert: dict, recent: dict[tuple[str, int], float]) -> bool:
     if key in recent:
         if now - recent[key] <= 30.0:
             return True
+    if len(recent) >= 4096:
+        if isinstance(recent, OrderedDict):
+            recent.popitem(last=False)
+        else:
+            recent.pop(next(iter(recent)))
     recent[key] = now
+    if isinstance(recent, OrderedDict):
+        recent.move_to_end(key)
+    return False
+
+
+def rate_limit_ml_alert(
+    alert: dict,
+    recent: OrderedDict[str, deque[float]],
+    *,
+    now: Optional[float] = None,
+    max_alerts: int = LIVE_SOURCE_ALERT_RATE_LIMIT,
+    window_seconds: float = LIVE_SOURCE_ALERT_WINDOW_SECONDS,
+    max_sources: int = 4096,
+) -> bool:
+    """Return True when a source exceeded its bounded sliding-window ML quota."""
+    if alert.get("rule_alert") or alert.get("label", 0) <= 0:
+        return False
+    timestamp = time.time() if now is None else now
+    source_ip = str(alert.get("source_ip") or "unknown")
+    for source, events in list(recent.items()):
+        while events and timestamp - events[0] >= window_seconds:
+            events.popleft()
+        if not events:
+            recent.pop(source, None)
+    events = recent.get(source_ip)
+    if events is None:
+        while len(recent) >= max_sources:
+            recent.popitem(last=False)
+        events = deque(maxlen=max_alerts)
+        recent[source_ip] = events
+    else:
+        recent.move_to_end(source_ip)
+    if len(events) >= max_alerts:
+        return True
+    events.append(timestamp)
     return False
 
 
@@ -241,6 +289,7 @@ def init_state():
         "n_ood":         0,
         "n_withheld":    0,
         "recent_ml_alerts": {},
+        "recent_source_alerts": OrderedDict(),
         "view":          "Technical",
     }
     for k, v in defaults.items():
@@ -879,10 +928,11 @@ def main():
         shap_exp = st.session_state["shap_exp"]
         llm_exp  = st.session_state["llm_exp"]
         new_alerts = []
+        live_config_errors = []
         if live_mode:
             from dashboard.config_validation import validate_live_capture_settings
 
-            config_errors = validate_live_capture_settings(
+            live_config_errors = validate_live_capture_settings(
                 interface=interface,
                 flow_timeout=flow_timeout,
                 bpf_filter=bpf_filter,
@@ -899,10 +949,13 @@ def main():
                 scan_distinct_hosts=LIVE_SCAN_DISTINCT_HOSTS,
                 scan_distinct_ports=LIVE_SCAN_DISTINCT_PORTS,
                 scan_window_seconds=LIVE_SCAN_WINDOW_SECONDS,
+                source_alert_rate_limit=LIVE_SOURCE_ALERT_RATE_LIMIT,
+                source_alert_window_seconds=LIVE_SOURCE_ALERT_WINDOW_SECONDS,
+                capture_stall_seconds=LIVE_CAPTURE_STALL_SECONDS,
             )
-            if config_errors:
+            if live_config_errors:
                 st.error("Live capture refused because its configuration is invalid:\n- "
-                         + "\n- ".join(config_errors))
+                         + "\n- ".join(live_config_errors))
                 previous_capture = st.session_state.get("live_capture")
                 if previous_capture is not None:
                     previous_capture.stop()
@@ -936,7 +989,8 @@ def main():
                 demo_hosts_only, demo_hosts_text, source_ip_windows,
                 source_window_packets, source_window_seconds,
                 LIVE_SCAN_DISTINCT_HOSTS, LIVE_SCAN_DISTINCT_PORTS,
-                LIVE_SCAN_WINDOW_SECONDS,
+                LIVE_SCAN_WINDOW_SECONDS, LIVE_SOURCE_ALERT_RATE_LIMIT,
+                LIVE_SOURCE_ALERT_WINDOW_SECONDS,
             )
             capture = st.session_state.get("live_capture")
             if capture is None or st.session_state.get("live_capture_config") != capture_config:
@@ -965,8 +1019,17 @@ def main():
                 capture.start()
             if capture.error:
                 st.error(capture.error)
-            elif capture.running:
+            if capture.running:
                 st.info(f"Capturing live packets on `{capture.interface}`; completed flows appear after {flow_timeout:g}s of inactivity.")
+            stalled_seconds = capture.seconds_since_last_packet()
+            if (
+                capture.running
+                and stalled_seconds is not None
+                and stalled_seconds >= LIVE_CAPTURE_STALL_SECONDS
+            ):
+                st.warning(
+                    f"Capture stalled: no packets in {int(stalled_seconds)} seconds."
+                )
             for rule in capture.poll_rule_alerts():
                 new_alerts.append(make_rule_alert(rule))
             for flow in capture.poll_completed():
@@ -1022,10 +1085,30 @@ def main():
             logger.info("live_ood_flows_flagged=%d", ood_batch_count)
 
         recent_ml_alerts = st.session_state.setdefault("recent_ml_alerts", {})
+        recent_source_alerts = st.session_state.setdefault(
+            "recent_source_alerts", OrderedDict()
+        )
         for alert in new_alerts:
             if dedupe_ml_alert(alert, recent_ml_alerts):
                 continue
             alert.setdefault("alert_id", make_alert_id())
+            if alert.get("live_capture") and rate_limit_ml_alert(
+                alert, recent_source_alerts
+            ):
+                alert["withheld_reason"] = (
+                    "per-source ML alert rate limit exceeded"
+                )
+                st.session_state["n_withheld"] += 1
+                append_withheld_alert_log(alert)
+                persist_alert(alert, ROOT / "logs" / "alerts.sqlite")
+                logger.warning(
+                    "alert withheld",
+                    extra={
+                        "event": "alert_rate_limited",
+                        "alert_id": alert["alert_id"],
+                    },
+                )
+                continue
             st.session_state["alerts"].append(alert)
             st.session_state["n_processed"] += 1
             if should_hide_noisy_alert(alert):
@@ -1046,6 +1129,40 @@ def main():
             st.session_state["live_capture"].metrics["flows_withheld"] = st.session_state["n_withheld"]
             st.session_state["live_capture"].metrics["rule_alerts_raised"] = (
                 st.session_state["live_capture"].metrics.get("rule_alerts_raised", 0)
+            )
+            active_capture = st.session_state["live_capture"]
+            capture_status = (
+                "running" if active_capture.running
+                else "error" if active_capture.error else "stopped"
+            )
+            publish_capture_status(
+                ROOT / "logs" / "capture_status.json",
+                {
+                    "capture_status": capture_status,
+                    "capture_error": active_capture.error,
+                    "model_loaded": st.session_state["lgbm"] is not None,
+                    "ood_reference_loaded": st.session_state["ood_guard"] is not None,
+                    "last_packet_time": active_capture.last_packet_time,
+                    "alert_count": st.session_state["n_detected"],
+                    "withheld_count": st.session_state["n_withheld"],
+                    "capture_metrics": dict(active_capture.metrics),
+                },
+            )
+        else:
+            publish_capture_status(
+                ROOT / "logs" / "capture_status.json",
+                {
+                    "capture_status": (
+                        "error" if live_config_errors else "stopped"
+                    ),
+                    "capture_error": "; ".join(live_config_errors) or None,
+                    "model_loaded": st.session_state["lgbm"] is not None,
+                    "ood_reference_loaded": st.session_state["ood_guard"] is not None,
+                    "last_packet_time": None,
+                    "alert_count": st.session_state["n_detected"],
+                    "withheld_count": st.session_state["n_withheld"],
+                    "capture_metrics": {},
+                },
             )
 
         render_metrics_panel()

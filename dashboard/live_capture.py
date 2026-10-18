@@ -15,7 +15,7 @@ import socket
 import subprocess
 import threading
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -24,6 +24,12 @@ import numpy as np
 from data.schema import FEATURE_NAMES
 
 logger = logging.getLogger(__name__)
+MAX_PACKETS_PER_FLOW = 10_000
+MAX_ACTIVE_FLOWS = 4_096
+MAX_CAPTURE_QUEUE = 2_048
+MAX_RULE_ALERT_QUEUE = 1_024
+MAX_TRACKED_SCAN_SOURCES = 4_096
+MAX_PACKETS_PER_SOURCE_WINDOW = 4_096
 
 
 @dataclass
@@ -47,7 +53,9 @@ class Flow:
     first_seen: float
     last_seen: float
     forward_endpoint: tuple[str, int]
-    packets: list[PacketRecord] = field(default_factory=list)
+    packets: deque[PacketRecord] = field(
+        default_factory=lambda: deque(maxlen=MAX_PACKETS_PER_FLOW)
+    )
     direction_source_ip: Optional[str] = None
     last_peer_endpoint: Optional[tuple[str, int]] = None
 
@@ -202,9 +210,12 @@ def packet_to_record(packet: Any, timestamp: Optional[float] = None) -> Optional
 class FlowAssembler:
     """Group packets into bidirectional five-tuple flows and expire idle flows."""
 
-    def __init__(self, flow_timeout: float = 60.0):
+    def __init__(self, flow_timeout: float = 60.0, max_active_flows: int = MAX_ACTIVE_FLOWS):
+        if flow_timeout <= 0 or max_active_flows < 1:
+            raise ValueError("flow timeout and active-flow limit must be positive")
         self.flow_timeout = flow_timeout
-        self.flows: dict[tuple, Flow] = {}
+        self.max_active_flows = max_active_flows
+        self.flows: OrderedDict[tuple, Flow] = OrderedDict()
         self._lock = threading.Lock()
 
     @staticmethod
@@ -219,8 +230,13 @@ class FlowAssembler:
             key = self._key(packet)
             flow = self.flows.get(key)
             if flow is None:
+                if len(self.flows) >= self.max_active_flows:
+                    _, oldest = self.flows.popitem(last=False)
+                    completed.append(oldest)
                 flow = Flow(key, packet.timestamp, packet.timestamp, (packet.src, packet.src_port))
                 self.flows[key] = flow
+            else:
+                self.flows.move_to_end(key)
             flow.add(packet)
         return completed
 
@@ -238,14 +254,18 @@ class FlowAssembler:
 class SourceIPWindowAssembler:
     """Group packets by source IP until a packet-count or time limit is reached."""
 
-    def __init__(self, max_packets: int = 10, window_seconds: float = 2.0):
-        if max_packets < 1:
-            raise ValueError("max_packets must be at least 1")
-        if window_seconds <= 0:
-            raise ValueError("window_seconds must be greater than 0")
+    def __init__(
+        self,
+        max_packets: int = 10,
+        window_seconds: float = 2.0,
+        max_sources: int = MAX_TRACKED_SCAN_SOURCES,
+    ):
+        if max_packets < 1 or window_seconds <= 0 or max_sources < 1:
+            raise ValueError("window and packet/source limits must be positive")
         self.max_packets = max_packets
         self.window_seconds = window_seconds
-        self.windows: dict[str, Flow] = {}
+        self.max_sources = max_sources
+        self.windows: OrderedDict[str, Flow] = OrderedDict()
         self._lock = threading.Lock()
 
     def add_packet(self, packet: PacketRecord) -> list[Flow]:
@@ -254,6 +274,9 @@ class SourceIPWindowAssembler:
             completed.extend(self._expire_locked(packet.timestamp))
             flow = self.windows.get(packet.src)
             if flow is None:
+                if len(self.windows) >= self.max_sources:
+                    _, oldest = self.windows.popitem(last=False)
+                    completed.append(oldest)
                 peer = (packet.dst, packet.dst_port)
                 flow = Flow(
                     key=((packet.src, 0), peer, packet.protocol),
@@ -263,6 +286,8 @@ class SourceIPWindowAssembler:
                     direction_source_ip=packet.src,
                 )
                 self.windows[packet.src] = flow
+            else:
+                self.windows.move_to_end(packet.src)
             flow.add(packet)
             flow.key = (
                 flow.forward_endpoint,
@@ -297,18 +322,22 @@ class ScanHeuristic:
         distinct_hosts: int = 5,
         distinct_ports: int = 10,
         window_seconds: float = 2.0,
+        max_sources: int = MAX_TRACKED_SCAN_SOURCES,
     ):
-        if distinct_hosts < 1 or distinct_ports < 1:
+        if distinct_hosts < 1 or distinct_ports < 1 or max_sources < 1:
             raise ValueError("scan thresholds must be at least 1")
         if window_seconds <= 0:
             raise ValueError("window_seconds must be greater than 0")
         self.distinct_hosts = distinct_hosts
         self.distinct_ports = distinct_ports
         self.window_seconds = window_seconds
-        self._packets: dict[str, deque[PacketRecord]] = defaultdict(deque)
-        self._last_alert: dict[str, float] = {}
-        self._arp_targets: dict[tuple[str, str], deque[tuple[float, str]]] = defaultdict(deque)
-        self._last_arp_alert: dict[tuple[str, str], float] = {}
+        self.max_sources = max_sources
+        self._packets: OrderedDict[str, deque[PacketRecord]] = OrderedDict()
+        self._last_alert: OrderedDict[str, float] = OrderedDict()
+        self._arp_targets: OrderedDict[
+            tuple[str, str], deque[tuple[float, str]]
+        ] = OrderedDict()
+        self._last_arp_alert: OrderedDict[tuple[str, str], float] = OrderedDict()
         self._lock = threading.Lock()
 
     def process(self, packet: PacketRecord) -> Optional[dict]:
@@ -316,7 +345,13 @@ class ScanHeuristic:
         with self._lock:
             cutoff = packet.timestamp - self.window_seconds
             self._prune_locked(cutoff)
-            packets = self._packets[packet.src]
+            packets = self._packets.get(packet.src)
+            if packets is None:
+                self._ensure_capacity_locked(self._packets, self._last_alert)
+                packets = deque(maxlen=MAX_PACKETS_PER_SOURCE_WINDOW)
+                self._packets[packet.src] = packets
+            else:
+                self._packets.move_to_end(packet.src)
             packets.append(packet)
 
             hosts = {item.dst for item in packets if item.dst != packet.src}
@@ -347,6 +382,7 @@ class ScanHeuristic:
                 return None
 
             self._last_alert[packet.src] = packet.timestamp
+            self._last_alert.move_to_end(packet.src)
             protocols = sorted({
                 self.PROTOCOL_NAMES.get(item.protocol, f"IP protocol {item.protocol}")
                 for item in packets
@@ -381,7 +417,13 @@ class ScanHeuristic:
             cutoff = timestamp - self.window_seconds
             self._prune_locked(cutoff)
             key = (sender_ip, sender_mac)
-            targets = self._arp_targets[key]
+            targets = self._arp_targets.get(key)
+            if targets is None:
+                self._ensure_capacity_locked(self._arp_targets, self._last_arp_alert)
+                targets = deque(maxlen=MAX_PACKETS_PER_SOURCE_WINDOW)
+                self._arp_targets[key] = targets
+            else:
+                self._arp_targets.move_to_end(key)
             targets.append((timestamp, target_ip))
             while targets and targets[0][0] < cutoff:
                 targets.popleft()
@@ -392,6 +434,7 @@ class ScanHeuristic:
             if last_alert is not None and timestamp - last_alert < self.window_seconds:
                 return None
             self._last_arp_alert[key] = timestamp
+            self._last_arp_alert.move_to_end(key)
             explanation = (
                 f"Sender {sender_ip} ({sender_mac}) queried {len(distinct_targets)} distinct target IPs "
                 f"with ARP who-has requests within {self.window_seconds:g} s. "
@@ -425,6 +468,11 @@ class ScanHeuristic:
         for sender_key, timestamp in list(self._last_arp_alert.items()):
             if timestamp < cutoff:
                 self._last_arp_alert.pop(sender_key, None)
+
+    def _ensure_capacity_locked(self, primary: OrderedDict, companion: OrderedDict) -> None:
+        if len(primary) >= self.max_sources:
+            oldest, _ = primary.popitem(last=False)
+            companion.pop(oldest, None)
 
 
 def _arp_who_has_request(packet: Any) -> Optional[tuple[str, str, str, float]]:
@@ -463,8 +511,19 @@ class LivePacketCapture:
         scan_distinct_hosts: int = 5,
         scan_distinct_ports: int = 10,
         scan_window_seconds: float = 2.0,
+        restart_backoff_seconds: float = 1.0,
+        max_restart_backoff_seconds: float = 30.0,
     ):
-        self.interface = interface or detect_interface()
+        self.interface = detect_interface() if interface is None else interface
+        if not self.interface.strip():
+            raise ValueError("capture interface must not be empty")
+        if restart_backoff_seconds <= 0 or max_restart_backoff_seconds < restart_backoff_seconds:
+            raise ValueError("capture restart backoff limits are invalid")
+        self.restart_backoff_seconds = restart_backoff_seconds
+        self.max_restart_backoff_seconds = max_restart_backoff_seconds
+        self.restart_count = 0
+        self.started_at: Optional[float] = None
+        self.last_packet_time: Optional[float] = None
         self.assembler = (
             SourceIPWindowAssembler(source_window_packets, source_window_seconds)
             if source_ip_windows else FlowAssembler(flow_timeout)
@@ -476,8 +535,6 @@ class LivePacketCapture:
             distinct_ports=scan_distinct_ports,
             window_seconds=scan_window_seconds,
         )
-        self.completed: list[Flow] = []
-        self.rule_alerts: list[dict] = []
         self.metrics: dict[str, int] = {
             "packets_captured": 0,
             "packets_dropped_multicast": 0,
@@ -489,6 +546,8 @@ class LivePacketCapture:
             "ip_flows_built": 0,
             "flows_withheld": 0,
             "rule_alerts_raised": 0,
+            "flows_dropped_queue": 0,
+            "rule_alerts_dropped_queue": 0,
         }
         self.arp_allowlist = ()
         self.arp_denylist = ()
@@ -501,32 +560,47 @@ class LivePacketCapture:
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._lock = threading.Lock()
+        self.completed: deque[Flow] = deque(maxlen=MAX_CAPTURE_QUEUE)
+        self.rule_alerts: deque[dict] = deque(maxlen=MAX_RULE_ALERT_QUEUE)
 
     def start(self) -> None:
         if self.running:
             return
         self._stop.clear()
         self.running = True
+        self.started_at = time.time()
+        self.error = None
         self._thread = threading.Thread(target=self._capture_loop, daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
-        self.running = False
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=3.0)
+        if thread is None or not thread.is_alive():
+            self.running = False
+
+    def seconds_since_last_packet(self, now: Optional[float] = None) -> Optional[float]:
+        reference = self.last_packet_time or self.started_at
+        if reference is None:
+            return None
+        return max((time.time() if now is None else now) - reference, 0.0)
 
     def poll_completed(self) -> list[Flow]:
         with self._lock:
-            flows = self.completed
-            self.completed = []
+            flows = list(self.completed)
+            self.completed.clear()
         return flows
 
     def poll_rule_alerts(self) -> list[dict]:
         with self._lock:
-            alerts = self.rule_alerts
-            self.rule_alerts = []
+            alerts = list(self.rule_alerts)
+            self.rule_alerts.clear()
         return alerts
 
     def _capture_loop(self) -> None:
+        backoff = self.restart_backoff_seconds
         try:
             from scapy.sendrecv import sniff
             while not self._stop.is_set():
@@ -538,16 +612,25 @@ class LivePacketCapture:
                 }
                 if self.bpf_filter:
                     sniff_kwargs["filter"] = self.bpf_filter
-                sniff(**sniff_kwargs)
+                try:
+                    sniff(**sniff_kwargs)
+                    self.error = None
+                    backoff = self.restart_backoff_seconds
+                except Exception as exc:
+                    self.error = f"Live capture failed on {self.interface!r}; retrying: {exc}"
+                    self.restart_count += 1
+                    logger.exception(
+                        "capture_failed",
+                        extra={"event": "capture_restart", "restart_count": self.restart_count},
+                    )
+                    if self._stop.wait(backoff):
+                        break
+                    backoff = min(backoff * 2, self.max_restart_backoff_seconds)
+                    continue
                 self._queue(self.assembler.expire())
-        except (PermissionError, OSError) as exc:
-            self.error = (
-                f"Live capture permission denied on {self.interface!r}. "
-                "Run the dashboard with sudo or grant CAP_NET_RAW/CAP_NET_ADMIN "
-                f"to the Python interpreter. Details: {exc}"
-            )
         except Exception as exc:
-            self.error = f"Live capture failed on {self.interface!r}: {exc}"
+            self.error = f"Live capture could not initialize on {self.interface!r}: {exc}"
+            logger.exception("capture_initialization_failed", extra={"event": "capture_failed"})
         finally:
             self.running = False
 
@@ -557,29 +640,26 @@ class LivePacketCapture:
             sender_ip, sender_mac, target_ip, timestamp = arp_info
             with self._lock:
                 self.metrics["arp_packets_seen"] += 1
+                self.metrics["packets_captured"] += 1
+                self.last_packet_time = timestamp
             if self.arp_allowlist or self.arp_denylist or self.arp_broadcast_networks or self.arp_drop_public or self.arp_demo_only:
-                try:
-                    from dashboard.traffic_safety import flow_is_allowed
+                from dashboard.traffic_safety import flow_is_allowed
 
-                    allowed = flow_is_allowed(
-                        sender_ip,
-                        target_ip,
-                        allowlist=self.arp_allowlist,
-                        denylist=self.arp_denylist,
-                        broadcast_networks=self.arp_broadcast_networks,
-                        drop_public=self.arp_drop_public,
-                        demo_only=False,
-                        demo_hosts=(),
-                    )
-                except Exception:
-                    allowed = False
+                allowed = flow_is_allowed(
+                    sender_ip,
+                    target_ip,
+                    allowlist=self.arp_allowlist,
+                    denylist=self.arp_denylist,
+                    broadcast_networks=self.arp_broadcast_networks,
+                    drop_public=self.arp_drop_public,
+                    demo_only=False,
+                    demo_hosts=(),
+                )
                 if not allowed:
                     return
             rule_alert = self.scan_heuristic.process_arp_request(sender_ip, sender_mac, target_ip, timestamp)
             if rule_alert is not None:
-                with self._lock:
-                    self.rule_alerts.append(rule_alert)
-                    self.metrics["rule_alerts_raised"] += 1
+                self._queue_rule_alert(rule_alert)
             return
 
         record = packet_to_record(packet)
@@ -587,8 +667,8 @@ class LivePacketCapture:
             return
         with self._lock:
             self.metrics["packets_captured"] += 1
+            self.last_packet_time = record.timestamp
         try:
-            from dashboard.traffic_safety import flow_is_allowed
             source = record.src
             dest = record.dst
             if source.startswith("224.") or source.startswith("239.") or source.startswith("ff"):
@@ -618,13 +698,17 @@ class LivePacketCapture:
                             self.metrics["packets_dropped_demo_hosts"] += 1
                         return
                 return
-        except Exception:
-            pass
+        except (ValueError, TypeError) as exc:
+            self.error = f"Live packet address validation failed; packet withheld: {exc}"
+            logger.warning("packet_validation_failed", extra={"event": "packet_withheld"})
+            return
+        except Exception as exc:
+            self.error = f"Live packet filtering failed; packet withheld: {exc}"
+            logger.exception("packet_filter_failed", extra={"event": "packet_withheld"})
+            return
         rule_alert = self.scan_heuristic.process(record)
         if rule_alert is not None:
-            with self._lock:
-                self.rule_alerts.append(rule_alert)
-                self.metrics["rule_alerts_raised"] += 1
+            self._queue_rule_alert(rule_alert)
         queued = self.assembler.add_packet(record)
         self._queue(queued)
         if queued:
@@ -634,7 +718,16 @@ class LivePacketCapture:
     def _queue(self, flows: list[Flow]) -> None:
         if flows:
             with self._lock:
+                overflow = max(0, len(self.completed) + len(flows) - self.completed.maxlen)
+                self.metrics["flows_dropped_queue"] += overflow
                 self.completed.extend(flows)
+
+    def _queue_rule_alert(self, alert: dict) -> None:
+        with self._lock:
+            if len(self.rule_alerts) == self.rule_alerts.maxlen:
+                self.metrics["rule_alerts_dropped_queue"] += 1
+            self.rule_alerts.append(alert)
+            self.metrics["rule_alerts_raised"] += 1
 
 
 def detect_interface() -> str:

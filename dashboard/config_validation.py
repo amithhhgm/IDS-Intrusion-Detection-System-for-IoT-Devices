@@ -27,6 +27,9 @@ def validate_live_capture_settings(
     scan_distinct_hosts: Any,
     scan_distinct_ports: Any,
     scan_window_seconds: Any,
+    source_alert_rate_limit: Any = 20,
+    source_alert_window_seconds: Any = 60.0,
+    capture_stall_seconds: Any = 30,
 ) -> list[str]:
     """Return clear validation errors; an empty list means settings are safe to use."""
     errors = list(LIVE_CONFIG_ERRORS)
@@ -49,6 +52,7 @@ def validate_live_capture_settings(
         ("OOD threshold", ood_threshold, 0.0, 1.0),
         ("Source window seconds", source_window_seconds, 0.1, 60.0),
         ("Scan window seconds", scan_window_seconds, 0.1, 60.0),
+        ("Source alert-rate window seconds", source_alert_window_seconds, 1.0, 3600.0),
     ):
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             errors.append(f"{name} must be numeric")
@@ -59,6 +63,8 @@ def validate_live_capture_settings(
         ("Source window packet count", source_window_packets, 1, 1000),
         ("Distinct host threshold", scan_distinct_hosts, 1, 1000),
         ("Distinct port threshold", scan_distinct_ports, 1, 65535),
+        ("Per-source ML alert limit", source_alert_rate_limit, 1, 10000),
+        ("Capture stall timeout", capture_stall_seconds, 1, 3600),
     ):
         if isinstance(value, bool) or not isinstance(value, int):
             errors.append(f"{name} must be an integer")

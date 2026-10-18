@@ -171,6 +171,39 @@ def export_alerts(database_path: Path, export_format: str) -> str:
     raise ValueError("export_format must be 'csv' or 'json'")
 
 
+def publish_capture_status(status_path: Path, status: dict[str, Any]) -> None:
+    """Atomically publish the dashboard capture state for the API health endpoint."""
+    status_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = status_path.with_name(f".{status_path.name}.tmp")
+    temporary.write_text(json.dumps(status, sort_keys=True), encoding="utf-8")
+    os.replace(temporary, status_path)
+
+
+def read_capture_status(status_path: Path) -> dict[str, Any]:
+    if not status_path.exists():
+        return {
+            "capture_status": "not_running",
+            "last_packet_time": None,
+            "alert_count": 0,
+            "withheld_count": 0,
+            "capture_metrics": {},
+        }
+    try:
+        payload = json.loads(status_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return {
+            "capture_status": "status_unavailable",
+            "status_error": str(exc),
+            "last_packet_time": None,
+            "alert_count": 0,
+            "withheld_count": 0,
+            "capture_metrics": {},
+        }
+    if not isinstance(payload, dict):
+        raise ValueError("capture status document must be a JSON object")
+    return payload
+
+
 def append_withheld_audit(
     alert: dict[str, Any],
     log_path: Path,

@@ -159,3 +159,141 @@ def test_json_logging_is_structured_rotating_and_redacts_secrets(tmp_path):
     assert "not-a-real-password" not in (tmp_path / f"{name}.jsonl").read_text()
     assert any(record.get("alert_id") == "fake-alert-id" for record in records)
     assert (tmp_path / f"{name}.jsonl.1").exists()
+
+
+def test_source_rate_limit_is_sliding_window_and_bounded():
+    from collections import OrderedDict
+
+    from dashboard.app import rate_limit_ml_alert
+
+    recent = OrderedDict()
+    for source_number in range(1000):
+        alert = {"source_ip": f"192.0.2.{source_number}", "label": 1}
+        assert not rate_limit_ml_alert(
+            alert, recent, now=float(source_number), max_alerts=3,
+            window_seconds=60, max_sources=24,
+        )
+    assert len(recent) <= 24
+    capped_source = "192.0.2.2000"
+    alert = {"source_ip": capped_source, "label": 1}
+    assert not rate_limit_ml_alert(
+        alert, recent, now=2000, max_alerts=2, window_seconds=60, max_sources=24
+    )
+    assert not rate_limit_ml_alert(
+        alert, recent, now=2001, max_alerts=2, window_seconds=60, max_sources=24
+    )
+    assert rate_limit_ml_alert(
+        alert, recent, now=2002, max_alerts=2, window_seconds=60, max_sources=24
+    )
+    assert not rate_limit_ml_alert(
+        alert, recent, now=2062, max_alerts=2, window_seconds=60, max_sources=24
+    )
+
+
+def test_live_capture_queues_and_assemblers_have_hard_memory_limits():
+    from dashboard.live_capture import (
+        Flow,
+        FlowAssembler,
+        LivePacketCapture,
+        PacketRecord,
+        ScanHeuristic,
+    )
+
+    def packet(timestamp, source, destination):
+        return PacketRecord(
+            timestamp, 60, 0, source, destination, 40000, 80, 6, 20
+        )
+
+    assembler = FlowAssembler(flow_timeout=60, max_active_flows=8)
+    for index in range(100):
+        assembler.add_packet(
+            packet(float(index), f"192.0.2.{index}", "198.51.100.2")
+        )
+    assert len(assembler.flows) <= 8
+
+    heuristic = ScanHeuristic(max_sources=8)
+    for index in range(1000):
+        heuristic.process(
+            packet(float(index), f"192.0.2.{index}", "198.51.100.2")
+        )
+        heuristic.process_arp_request(
+            f"192.0.2.{index}", f"00:00:00:00:{index // 256:02x}:{index % 256:02x}",
+            "192.0.2.1", float(index),
+        )
+    assert len(heuristic._packets) <= 8
+    assert len(heuristic._arp_targets) <= 8
+    assert len(heuristic._last_alert) <= 8
+    assert len(heuristic._last_arp_alert) <= 8
+
+    capture = LivePacketCapture(interface="fake0")
+    capture._queue([
+        Flow((index,), 1.0, 1.0, ("192.0.2.1", 1))
+        for index in range(3000)
+    ])
+    assert len(capture.completed) <= 2048
+    assert capture.metrics["flows_dropped_queue"] == 952
+
+
+def test_flow_packet_history_is_bounded():
+    from dashboard.live_capture import Flow, MAX_PACKETS_PER_FLOW, PacketRecord
+
+    flow = Flow(("fake",), 0.0, 0.0, ("192.0.2.1", 1))
+    for timestamp in range(MAX_PACKETS_PER_FLOW + 5):
+        flow.add(
+            PacketRecord(float(timestamp), 60, 0, "192.0.2.1", "192.0.2.2", 1, 2, 6, 20)
+        )
+    assert len(flow.packets) == MAX_PACKETS_PER_FLOW
+
+
+def test_capture_restarts_after_failure_and_stops_gracefully(monkeypatch):
+    import scapy.sendrecv
+
+    from dashboard.live_capture import LivePacketCapture
+
+    capture = LivePacketCapture(
+        interface="fake0",
+        restart_backoff_seconds=0.001,
+        max_restart_backoff_seconds=0.01,
+    )
+    calls = []
+
+    def fake_sniff(**_kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError("simulated capture failure")
+        capture._stop.set()
+
+    monkeypatch.setattr(scapy.sendrecv, "sniff", fake_sniff)
+    capture.start()
+    capture._thread.join(timeout=2)
+    capture.stop()
+
+    assert len(calls) >= 2
+    assert capture.restart_count == 1
+    assert not capture.running
+
+
+def test_capture_stall_age_uses_start_time_until_first_packet():
+    from dashboard.live_capture import LivePacketCapture
+
+    capture = LivePacketCapture(interface="fake0")
+    capture.started_at = 100.0
+    assert capture.seconds_since_last_packet(now=135.0) == 35.0
+    capture.last_packet_time = 130.0
+    assert capture.seconds_since_last_packet(now=135.0) == 5.0
+
+
+def test_capture_status_is_available_for_health_checks(tmp_path):
+    from dashboard.production import publish_capture_status, read_capture_status
+
+    status_path = tmp_path / "capture_status.json"
+    status = {
+        "capture_status": "running",
+        "last_packet_time": 123.0,
+        "alert_count": 4,
+        "withheld_count": 8,
+        "capture_metrics": {"packets_captured": 10},
+    }
+    publish_capture_status(status_path, status)
+
+    assert read_capture_status(status_path) == status

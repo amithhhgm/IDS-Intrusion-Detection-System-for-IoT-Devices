@@ -99,3 +99,58 @@ def test_prediction_returns_503_when_model_is_unavailable(api_module):
     )
 
     assert response.status_code == 503
+
+
+def test_api_rate_limit_tracking_is_bounded_and_does_not_store_api_keys(api_module, monkeypatch):
+    from starlette.requests import Request
+
+    monkeypatch.setattr(api_module, "MAX_RATE_LIMIT_CLIENTS", 16)
+    for index in range(200):
+        api_key = f"fake-api-key-{index}"
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "path": "/",
+            "raw_path": b"/",
+            "query_string": b"",
+            "headers": [(b"x-api-key", api_key.encode())],
+            "client": ("127.0.0.1", 1234),
+            "server": ("testserver", 80),
+            "scheme": "http",
+        }
+        api_module._check_rate_limit(Request(scope))
+
+    assert len(api_module._rate_limit_history) <= 16
+    assert all(
+        len(history) <= api_module.RATE_LIMIT_REQUESTS
+        for history in api_module._rate_limit_history.values()
+    )
+    assert all("fake-api-key-" not in key for key in api_module._rate_limit_history)
+
+
+def test_health_reports_capture_model_ood_and_counters(api_module, tmp_path, monkeypatch):
+    from dashboard.production import publish_capture_status
+
+    monkeypatch.setattr(api_module, "CAPTURE_STATUS_PATH", tmp_path / "capture.json")
+    publish_capture_status(
+        api_module.CAPTURE_STATUS_PATH,
+        {
+            "capture_status": "running",
+            "capture_error": None,
+            "last_packet_time": 123.0,
+            "alert_count": 4,
+            "withheld_count": 8,
+            "capture_metrics": {"packets_captured": 10},
+        },
+    )
+    api_module._state["ood_reference_loaded"] = True
+
+    response = api_module.health()
+
+    assert response["model_loaded"] is True
+    assert response["ood_reference_loaded"] is True
+    assert response["capture_status"] == "running"
+    assert response["last_packet_time"] == 123.0
+    assert response["alert_count"] == 4
+    assert response["withheld_count"] == 8
+    assert response["capture_metrics"]["packets_captured"] == 10
