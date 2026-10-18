@@ -2,6 +2,8 @@ import os
 import json
 import shutil
 import subprocess
+from collections import deque
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -60,11 +62,37 @@ printf 'Fake preflight passed\\n'
     return project, scripts_dir / "demo_ready.sh"
 
 
-def _run_demo_ready(project, script, result, guarded_attack_alerts=0):
+def _run_demo_ready(
+    project,
+    script,
+    result,
+    guarded_attack_alerts=0,
+    stress_flow_count=50,
+    production_packets=100,
+    stress_age_hours=0,
+):
     baseline_path = project / "baseline.json"
     baseline_path.write_text(json.dumps({
-        "demo_ready": guarded_attack_alerts == 0,
-        "guarded_attack_alerts": guarded_attack_alerts,
+        "baseline_mode": "production",
+        "effective_drop_public": True,
+        "effective_demo_hosts_only": True,
+        "capture_error": None,
+        "packets_captured": production_packets,
+        "arp_packets_seen": 4,
+        "ip_packets_passed_filters": 96,
+        "flow_count": 0,
+    }))
+    stress_path = project / "stress.json"
+    stress_path.write_text(json.dumps({
+        "baseline_mode": "stress",
+        "created_at": (
+            datetime.now(timezone.utc) - timedelta(hours=stress_age_hours)
+        ).isoformat(),
+        "minimum_flows": 50,
+        "flow_count": stress_flow_count,
+        "capture_error": None,
+        "ml_attack_alert_count": guarded_attack_alerts,
+        "shown_rule_alert_count": 0,
     }))
     environment = os.environ.copy()
     for key in (
@@ -73,10 +101,12 @@ def _run_demo_ready(project, script, result, guarded_attack_alerts=0):
         "XAI_IDS_DROP_PUBLIC", "XAI_IDS_OOD_THRESHOLD",
         "XAI_IDS_SCAN_DISTINCT_HOSTS", "XAI_IDS_SCAN_DISTINCT_PORTS",
         "XAI_IDS_SCAN_WINDOW_SECONDS", "XAI_IDS_CONFIDENCE_THRESHOLD",
+        "XAI_IDS_BENIGN_STRESS_REPORT", "XAI_IDS_BENIGN_STRESS_MAX_AGE_HOURS",
     ):
         environment.pop(key, None)
     environment["XAI_IDS_SKIP_CAPABILITY_CHECK"] = "true"
     environment["XAI_IDS_BENIGN_CALIBRATION_REPORT"] = str(baseline_path)
+    environment["XAI_IDS_BENIGN_STRESS_REPORT"] = str(stress_path)
     environment["FAKE_PREFLIGHT_RESULT"] = result
     return subprocess.run(
         ["bash", str(script)],
@@ -106,6 +136,8 @@ def test_demo_ready_reports_ready_with_effective_settings_and_no_secret(tmp_path
     assert "scan window seconds: 3.5" in result.stdout
     assert "confidence review threshold: 0.71" in result.stdout
     assert "withheld-flows counter: confirmed" in result.stdout
+    assert "production baseline: capture working; flows=0" in result.stdout
+    assert "stress baseline: passed (50 flows; zero shown ML/rule alerts" in result.stdout
     assert "fake-ready-secret" not in result.stdout + result.stderr
 
 
@@ -128,10 +160,39 @@ def test_demo_ready_fails_when_benign_baseline_has_guarded_attack(tmp_path):
     result = _run_demo_ready(project, script, "ready", guarded_attack_alerts=1)
 
     assert result.returncode != 0
-    assert "benign baseline: FAILED" in result.stdout
+    assert "stress baseline: FAILED (ML attack alerts=1, rule alerts=0)" in result.stdout
     assert result.stdout.splitlines()[-1] == (
-        "DEMO NOT READY: benign baseline is missing or failed"
+        "DEMO NOT READY: production or stress benign baseline is missing, failed, inconclusive, or stale"
     )
+
+
+def test_demo_ready_reports_stress_baseline_inconclusive_below_minimum(tmp_path):
+    project, script = _make_demo_project(tmp_path)
+
+    result = _run_demo_ready(project, script, "ready", stress_flow_count=49)
+
+    assert result.returncode != 0
+    assert "stress baseline: INCONCLUSIVE (49/50 minimum flows)" in result.stdout
+
+
+def test_demo_ready_requires_a_working_production_capture(tmp_path):
+    project, script = _make_demo_project(tmp_path)
+
+    result = _run_demo_ready(project, script, "ready", production_packets=0)
+
+    assert result.returncode != 0
+    assert "production baseline: FAILED (capture error or no packets captured)" in result.stdout
+
+
+def test_demo_ready_rejects_stale_stress_report(tmp_path):
+    project, script = _make_demo_project(tmp_path)
+
+    result = _run_demo_ready(
+        project, script, "ready", stress_age_hours=25
+    )
+
+    assert result.returncode != 0
+    assert "stress baseline: FAILED (stale or invalid timestamp; age=25.00 hours)" in result.stdout
 
 
 def test_benign_calibration_uses_live_attack_gates():
@@ -144,3 +205,46 @@ def test_benign_calibration_uses_live_attack_gates():
     assert not is_guarded_attack(3, 0.99, False, True, False, False)
     assert not is_guarded_attack(3, 0.99, False, False, True, False)
     assert not is_guarded_attack(3, 0.99, False, False, False, True)
+
+
+def test_benign_calibration_serializes_bounded_record_queues():
+    from calibrate_benign import _json_ready_records
+
+    records = deque([{"source_ip": "192.0.2.1"}], maxlen=10)
+    rule_records = deque([{"alert_type": "test rule"}], maxlen=10)
+
+    serialized = json.dumps(_json_ready_records(records, rule_records))
+
+    assert json.loads(serialized) == {
+        "flows": [{"source_ip": "192.0.2.1"}],
+        "rule_alerts": [{"alert_type": "test rule"}],
+    }
+
+
+def test_stress_filter_overrides_are_local_to_measurement_mode():
+    import config
+    from calibrate_benign import calibration_filter_settings
+
+    original_drop_public = config.LIVE_CAPTURE_DROP_PUBLIC
+    original_demo_hosts_only = config.LIVE_DEMO_HOSTS_ONLY
+
+    assert calibration_filter_settings(
+        stress=True, drop_public=True, demo_hosts_only=True
+    ) == (False, False)
+    assert calibration_filter_settings(
+        stress=False, drop_public=True, demo_hosts_only=True
+    ) == (True, True)
+    assert config.LIVE_CAPTURE_DROP_PUBLIC is original_drop_public
+    assert config.LIVE_DEMO_HOSTS_ONLY is original_demo_hosts_only
+
+
+def test_stress_mode_defaults_to_50_minimum_flows(monkeypatch):
+    import sys
+    from calibrate_benign import parse_args
+
+    monkeypatch.setattr(sys, "argv", ["calibrate_benign.py", "--stress"])
+
+    args = parse_args()
+
+    assert args.stress
+    assert args.minimum_flows == 50

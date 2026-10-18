@@ -38,6 +38,8 @@ ALERT_EXPORT_FIELDS = (
     "rule_alert",
     "needs_review",
     "needs_review_reason",
+    "target_ips",
+    "targets_truncated",
 )
 
 
@@ -171,7 +173,13 @@ def export_alerts(database_path: Path, export_format: str) -> str:
         output = StringIO()
         writer = csv.DictWriter(output, fieldnames=ALERT_EXPORT_FIELDS)
         writer.writeheader()
-        writer.writerows(alerts)
+        writer.writerows(
+            {
+                **alert,
+                "target_ips": json.dumps(alert.get("target_ips") or []),
+            }
+            for alert in alerts
+        )
         return output.getvalue()
     raise ValueError("export_format must be 'csv' or 'json'")
 
@@ -227,6 +235,9 @@ def append_withheld_audit(
         "reason": alert.get("needs_review_reason") or alert.get("withheld_reason")
         or "withheld by policy",
     }
+    if alert.get("target_ips") is not None:
+        payload["target_ips"] = alert["target_ips"]
+        payload["targets_truncated"] = bool(alert.get("targets_truncated", False))
     line = (json.dumps(payload, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
     if len(line) > max_bytes:
         raise ValueError("withheld-flow audit record exceeds the configured size cap")

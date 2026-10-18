@@ -6,7 +6,7 @@ import argparse
 import json
 import time
 from collections import Counter, OrderedDict, deque
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from config import (
@@ -55,6 +55,26 @@ def is_guarded_attack(
     )
 
 
+def _json_ready_records(records, rule_records):
+    return {"flows": list(records), "rule_alerts": list(rule_records)}
+
+
+def calibration_filter_settings(
+    *, stress: bool, drop_public: bool, demo_hosts_only: bool
+) -> tuple[bool, bool]:
+    if stress:
+        return False, False
+    return drop_public, demo_hosts_only
+
+
+def flush_open_capture(capture, record_flows, record_rule_alerts):
+    record_flows(capture.poll_completed())
+    record_rule_alerts(capture.poll_rule_alerts())
+    capture.flush_flows()
+    record_flows(capture.poll_completed())
+    record_rule_alerts(capture.poll_rule_alerts())
+
+
 def parse_args():
     parser = argparse.ArgumentParser(
         description="Capture presumed-benign laptop traffic and report IDS predictions"
@@ -62,8 +82,17 @@ def parse_args():
     parser.add_argument("--minutes", type=float, default=5.0)
     parser.add_argument("--interface", default=None)
     parser.add_argument("--flow-timeout", type=float, default=60.0)
+    parser.add_argument("--minimum-flows", type=int, default=50)
     parser.add_argument("--bpf-filter", default=LIVE_CAPTURE_BPF)
     parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument(
+        "--stress",
+        action="store_true",
+        help=(
+            "Measurement-only run: disable public-endpoint dropping and "
+            "demo-host-only filtering for this calibration process."
+        ),
+    )
     parser.add_argument(
         "--include-features", action="store_true",
         help="Include raw 78-feature vectors in the report",
@@ -73,8 +102,17 @@ def parse_args():
 
 def main():
     args = parse_args()
-    if args.minutes <= 0 or args.flow_timeout <= 0:
-        raise SystemExit("--minutes and --flow-timeout must be greater than zero")
+    if args.minutes <= 0 or args.flow_timeout <= 0 or args.minimum_flows < 1:
+        raise SystemExit(
+            "--minutes and --flow-timeout must be greater than zero, and "
+            "--minimum-flows must be at least one"
+        )
+
+    drop_public, demo_hosts_only = calibration_filter_settings(
+        stress=args.stress,
+        drop_public=LIVE_CAPTURE_DROP_PUBLIC,
+        demo_hosts_only=LIVE_DEMO_HOSTS_ONLY,
+    )
 
     model = LightGBMDetector().load()
     scaler = load_scaler()
@@ -91,8 +129,8 @@ def main():
             allowlist=allowlist,
             denylist=denylist,
             broadcast_networks=broadcast_networks,
-            drop_public=LIVE_CAPTURE_DROP_PUBLIC,
-            demo_only=LIVE_DEMO_HOSTS_ONLY,
+            drop_public=drop_public,
+            demo_only=demo_hosts_only,
             demo_hosts=demo_hosts,
         )
 
@@ -108,11 +146,14 @@ def main():
         scan_distinct_ports=LIVE_SCAN_DISTINCT_PORTS,
         scan_window_seconds=LIVE_SCAN_WINDOW_SECONDS,
         promiscuous=LIVE_CAPTURE_PROMISCUOUS,
+        scan_allowlist=allowlist,
     )
     capture.arp_allowlist = allowlist
     capture.arp_denylist = denylist
     capture.arp_broadcast_networks = broadcast_networks
-    capture.arp_drop_public = LIVE_CAPTURE_DROP_PUBLIC
+    capture.arp_drop_public = drop_public
+    capture.arp_demo_only = demo_hosts_only
+    capture.arp_demo_hosts = demo_hosts
     capture.start()
     deadline = time.monotonic() + args.minutes * 60
     records = deque(maxlen=10_000)
@@ -127,6 +168,7 @@ def main():
     rule_alert_count = 0
     ood_count = 0
     total_flows = 0
+    withheld_reason_counts = Counter()
 
     def record_flows(flows):
         nonlocal raw_attacks, guarded_attacks, ood_count, total_flows
@@ -178,6 +220,19 @@ def main():
                 deduplicated,
                 rate_limited,
             )
+            withheld_reasons = []
+            if out_of_distribution:
+                withheld_reasons.append("out_of_distribution")
+            if int(label) > 0:
+                if confidence < LOW_CONFIDENCE_THRESHOLD:
+                    withheld_reasons.append("low_confidence")
+                if impossible:
+                    withheld_reasons.append("semantic_rule")
+                if deduplicated:
+                    withheld_reasons.append("deduplication")
+                elif rate_limited:
+                    withheld_reasons.append("rate_limit")
+            withheld_reason_counts.update(withheld_reasons)
             total_flows += 1
             raw_class_counts[class_name] += 1
             ood_count += int(out_of_distribution)
@@ -201,7 +256,9 @@ def main():
                 "deduplicated": deduplicated,
                 "rate_limited": rate_limited,
                 "guarded_attack_alert": guarded_attack,
+                "withheld_reasons": withheld_reasons,
                 "packet_rate": packet_rate,
+                "reason": ", ".join(withheld_reasons) or None,
                 "guarded_class": (
                     "Unknown / Out-of-distribution"
                     if out_of_distribution else LABEL_MAP.get(int(label), str(label))
@@ -218,11 +275,16 @@ def main():
             rule_alert_count += 1
             rule_class_counts[alert["alert_type"]] += 1
             rule_records.append({
-                key: alert[key]
-                for key in (
-                    "timestamp", "source_ip", "dest_ip", "alert_type",
-                    "distinct_count", "window_seconds", "protocol_mix",
-                )
+                "timestamp": alert["timestamp"],
+                "source_ip": alert["source_ip"],
+                "dest_ip": alert["dest_ip"],
+                "alert_type": alert["alert_type"],
+                "distinct_count": alert["distinct_count"],
+                "window_seconds": alert["window_seconds"],
+                "protocol_mix": alert["protocol_mix"],
+                "confidence": None,
+                "ood_score": None,
+                "reason": alert.get("explanation", alert["alert_type"]),
             })
 
     try:
@@ -236,9 +298,10 @@ def main():
         capture.stop()
         if capture._thread is not None:
             capture._thread.join(timeout=2.0)
-        record_flows(capture.poll_completed())
-        record_rule_alerts(capture.poll_rule_alerts())
-        record_flows(capture.assembler.expire(now=time.time() + args.flow_timeout + 1))
+        if capture._thread is not None and capture._thread.is_alive():
+            capture.error = capture.error or "Capture thread did not stop cleanly"
+        else:
+            flush_open_capture(capture, record_flows, record_rule_alerts)
 
     total = total_flows
     guarded_alerts = guarded_attacks + rule_alert_count
@@ -250,17 +313,54 @@ def main():
         name: count / total for name, count in guarded_class_counts.items()
         if total
     }
-    demo_ready = total > 0 and guarded_alerts == 0
+    production_capture_ready = (
+        capture.metrics["packets_captured"] > 0 and capture.error is None
+    )
+    enough_stress_flows = total >= args.minimum_flows
+    stress_ready = (
+        enough_stress_flows and guarded_alerts == 0 and capture.error is None
+    )
+    demo_ready = stress_ready if args.stress else production_capture_ready
+    generated_at = datetime.now(timezone.utc).isoformat()
+    mode = "stress" if args.stress else "production"
     output = args.output or REPORT_DIR / (
-        f"benign_calibration_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+        f"benign_{mode}_calibration_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
     )
     report = {
+        "created_at": generated_at,
+        "baseline_mode": mode,
+        "measurement_mode": (
+            "stress measurement only; not a production setting"
+            if args.stress else "production settings"
+        ),
+        "stress_filter_overrides": (
+            {
+                "XAI_IDS_DROP_PUBLIC": "false",
+                "XAI_IDS_DEMO_HOSTS_ONLY": "false",
+            }
+            if args.stress else {}
+        ),
+        "effective_drop_public": drop_public,
+        "effective_demo_hosts_only": demo_hosts_only,
         "capture_error": capture.error,
         "interface": capture.interface,
         "requested_minutes": args.minutes,
         "flow_timeout_seconds": args.flow_timeout,
+        "minimum_flows": args.minimum_flows,
         "bpf_filter": args.bpf_filter,
         "flow_count": total,
+        "packets_captured": capture.metrics["packets_captured"],
+        "ip_packets_passed_filters": capture.metrics["ip_packets_passed_filters"],
+        "arp_packets_seen": capture.metrics["arp_packets_seen"],
+        "flows_built": capture.metrics["ip_flows_built"],
+        "packets_dropped_by_filter": {
+            "multicast": capture.metrics["packets_dropped_multicast"],
+            "link_local": capture.metrics["packets_dropped_link_local"],
+            "public": capture.metrics["packets_dropped_public"],
+            "demo_hosts_only": capture.metrics["packets_dropped_demo_hosts"],
+            "bpf": capture.metrics["packets_dropped_bpf"],
+        },
+        "flows_withheld_by_reason": dict(withheld_reason_counts),
         "retained_flow_records": len(records),
         "flow_records_truncated": total > len(records),
         "assumption": "Captured flows are presumed benign; verify the capture window before interpreting rates.",
@@ -276,16 +376,30 @@ def main():
         "ood_flow_fraction": ood_count / total if total else None,
         "raw_class_counts": dict(raw_class_counts),
         "raw_per_class_false_positive_rates": raw_class_rates,
+        "ml_attack_alerts_by_class": dict(guarded_class_counts),
+        "ml_attack_alert_count": guarded_attacks,
+        "shown_rule_alert_count": rule_alert_count,
         "guarded_attack_class_counts": dict(guarded_class_counts),
         "guarded_per_class_false_positive_rates": guarded_class_rates,
+        "production_capture_ready": production_capture_ready,
+        "production_verdict": (
+            "capture_working" if production_capture_ready else "capture_failed"
+        ),
+        "stress_flow_count_sufficient": enough_stress_flows,
+        "stress_ready": stress_ready,
+        "stress_verdict": (
+            "inconclusive" if args.stress and not enough_stress_flows
+            else "pass" if args.stress and stress_ready
+            else "fail" if args.stress
+            else "not_applicable"
+        ),
         "demo_ready": demo_ready,
         "training_note": (
             "No retraining was performed. Adding vetted laptop samples as an extra "
             "benign class is a separate, manual training decision."
         ),
-        "flows": records,
-        "rule_alerts": rule_records,
     }
+    report.update(_json_ready_records(records, rule_records))
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report, indent=2))
     print(json.dumps({
@@ -295,10 +409,19 @@ def main():
     print(f"Full report: {output}")
     if capture.error:
         raise SystemExit(capture.error)
-    if not demo_ready:
+    if args.stress and not enough_stress_flows:
         raise SystemExit(
-            "Benign baseline not demo-ready: capture no flows or at least one "
-            "attack alert passed the live confidence, OOD, semantic, and rate filters."
+            f"Stress baseline inconclusive: {total} flows built; "
+            f"{args.minimum_flows} required."
+        )
+    if args.stress and guarded_alerts:
+        raise SystemExit(
+            "Stress baseline failed: an ML attack-class or rule alert passed "
+            "the live confidence, OOD, semantic, and rate filters."
+        )
+    if not args.stress and not production_capture_ready:
+        raise SystemExit(
+            "Production baseline failed: no packets captured or capture failed."
         )
 
 

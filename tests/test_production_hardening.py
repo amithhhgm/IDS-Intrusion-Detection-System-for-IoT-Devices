@@ -91,6 +91,8 @@ def test_sqlite_alert_retention_and_json_csv_exports(tmp_path):
                 "class_name": "FakeAttack",
                 "confidence": 0.9,
                 "raw_features": [number],
+                "target_ips": ["192.0.2.21", "192.0.2.22"],
+                "targets_truncated": False,
             },
             database,
             retention_limit=2,
@@ -99,9 +101,11 @@ def test_sqlite_alert_retention_and_json_csv_exports(tmp_path):
     stored = load_alerts(database)
     assert {alert["alert_id"] for alert in stored} == {"fake-2", "fake-3"}
     assert all("raw_features" not in alert for alert in stored)
+    assert all(alert["target_ips"] == ["192.0.2.21", "192.0.2.22"] for alert in stored)
     assert json.loads(export_alerts(database, "json")) == stored
     csv_rows = list(csv.DictReader(io.StringIO(export_alerts(database, "csv"))))
     assert {row["alert_id"] for row in csv_rows} == {"fake-2", "fake-3"}
+    assert json.loads(csv_rows[0]["target_ips"]) == ["192.0.2.21", "192.0.2.22"]
 
 
 def test_withheld_audit_rotates_and_excludes_payloads(tmp_path):

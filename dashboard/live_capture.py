@@ -244,6 +244,12 @@ class FlowAssembler:
         with self._lock:
             return self._expire_locked(now if now is not None else time.time())
 
+    def flush(self) -> list[Flow]:
+        with self._lock:
+            flows = list(self.flows.values())
+            self.flows.clear()
+            return flows
+
     def _expire_locked(self, now: float) -> list[Flow]:
         expired = [flow for flow in self.flows.values() if now - flow.last_seen >= self.flow_timeout]
         for flow in expired:
@@ -302,6 +308,12 @@ class SourceIPWindowAssembler:
         with self._lock:
             return self._expire_locked(now if now is not None else time.time())
 
+    def flush(self) -> list[Flow]:
+        with self._lock:
+            flows = list(self.windows.values())
+            self.windows.clear()
+            return flows
+
     def _expire_locked(self, now: float) -> list[Flow]:
         expired = [
             flow for flow in self.windows.values()
@@ -323,6 +335,7 @@ class ScanHeuristic:
         distinct_ports: int = 10,
         window_seconds: float = 2.0,
         max_sources: int = MAX_TRACKED_SCAN_SOURCES,
+        allowed_networks: tuple = (),
     ):
         if distinct_hosts < 1 or distinct_ports < 1 or max_sources < 1:
             raise ValueError("scan thresholds must be at least 1")
@@ -332,6 +345,7 @@ class ScanHeuristic:
         self.distinct_ports = distinct_ports
         self.window_seconds = window_seconds
         self.max_sources = max_sources
+        self.allowed_networks = allowed_networks
         self._packets: OrderedDict[str, deque[PacketRecord]] = OrderedDict()
         self._last_alert: OrderedDict[str, float] = OrderedDict()
         self._arp_targets: OrderedDict[
@@ -354,10 +368,17 @@ class ScanHeuristic:
                 self._packets.move_to_end(packet.src)
             packets.append(packet)
 
-            hosts = {item.dst for item in packets if item.dst != packet.src}
+            hosts = {
+                item.dst for item in packets
+                if self._is_local_destination(item.dst)
+            }
             ports_by_host: dict[str, set[int]] = defaultdict(set)
             for item in packets:
-                if item.protocol in (6, 17) and item.dst_port > 0:
+                if (
+                    item.protocol in (6, 17)
+                    and item.dst_port > 0
+                    and self._is_local_destination(item.dst)
+                ):
                     ports_by_host[item.dst].add(item.dst_port)
 
             alert_type = None
@@ -388,17 +409,29 @@ class ScanHeuristic:
                 for item in packets
             })
             protocol_mix = ", ".join(protocols)
+            target_ips = (
+                sorted(hosts)[:20]
+                if alert_type.startswith("Possible host discovery")
+                else [destination]
+            )
+            targets_truncated = (
+                alert_type.startswith("Possible host discovery")
+                and len(hosts) > len(target_ips)
+            )
             if alert_type.startswith("Possible host discovery"):
                 explanation = (
                     f"Source {packet.src} contacted {count} distinct destination IPs "
                     f"within {self.window_seconds:g} s. Protocol mix: {protocol_mix}. "
+                    f"Counted targets: {', '.join(target_ips)}"
+                    f"{' (list capped at 20)' if targets_truncated else ''}. "
                     "No block recommendation."
                 )
             else:
                 explanation = (
                     f"Source {packet.src} contacted {count} distinct destination ports "
                     f"on {destination} within {self.window_seconds:g} s. "
-                    f"Protocol mix: {protocol_mix}. No block recommendation."
+                    f"Protocol mix: {protocol_mix}. Counted target: {destination}. "
+                    "No block recommendation."
                 )
             return {
                 "timestamp": packet.timestamp,
@@ -406,10 +439,31 @@ class ScanHeuristic:
                 "dest_ip": destination,
                 "alert_type": alert_type,
                 "distinct_count": count,
+                "target_ips": target_ips,
+                "targets_truncated": targets_truncated,
                 "window_seconds": self.window_seconds,
                 "protocol_mix": protocol_mix,
                 "explanation": explanation,
             }
+
+    def _is_local_destination(self, destination: str) -> bool:
+        try:
+            address = ipaddress.ip_address(destination)
+        except ValueError:
+            return False
+        if (
+            not address.is_private
+            or address.is_multicast
+            or address.is_link_local
+            or address.is_loopback
+            or address.is_unspecified
+            or address == ipaddress.ip_address("255.255.255.255")
+        ):
+            return False
+        return any(
+            address.version == network.version and address in network
+            for network in self.allowed_networks
+        )
 
     def process_arp_request(self, sender_ip: str, sender_mac: str, target_ip: str, timestamp: float) -> Optional[dict]:
         """Detect an ARP who-has sweep from a sender over a sliding window."""
@@ -512,6 +566,7 @@ class LivePacketCapture:
         scan_distinct_ports: int = 10,
         scan_window_seconds: float = 2.0,
         promiscuous: bool = False,
+        scan_allowlist: tuple = (),
         restart_backoff_seconds: float = 1.0,
         max_restart_backoff_seconds: float = 30.0,
     ):
@@ -536,9 +591,11 @@ class LivePacketCapture:
             distinct_hosts=scan_distinct_hosts,
             distinct_ports=scan_distinct_ports,
             window_seconds=scan_window_seconds,
+            allowed_networks=scan_allowlist,
         )
         self.metrics: dict[str, int] = {
             "packets_captured": 0,
+            "ip_packets_passed_filters": 0,
             "packets_dropped_multicast": 0,
             "packets_dropped_link_local": 0,
             "packets_dropped_public": 0,
@@ -712,18 +769,21 @@ class LivePacketCapture:
         rule_alert = self.scan_heuristic.process(record)
         if rule_alert is not None:
             self._queue_rule_alert(rule_alert)
+        with self._lock:
+            self.metrics["ip_packets_passed_filters"] += 1
         queued = self.assembler.add_packet(record)
         self._queue(queued)
-        if queued:
-            with self._lock:
-                self.metrics["ip_flows_built"] += len(queued)
 
     def _queue(self, flows: list[Flow]) -> None:
         if flows:
             with self._lock:
+                self.metrics["ip_flows_built"] += len(flows)
                 overflow = max(0, len(self.completed) + len(flows) - self.completed.maxlen)
                 self.metrics["flows_dropped_queue"] += overflow
                 self.completed.extend(flows)
+
+    def flush_flows(self) -> None:
+        self._queue(self.assembler.flush())
 
     def _queue_rule_alert(self, alert: dict) -> None:
         with self._lock:

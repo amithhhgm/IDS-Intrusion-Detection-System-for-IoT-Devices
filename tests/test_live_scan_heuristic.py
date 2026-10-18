@@ -9,6 +9,8 @@ import pytest
 from dashboard.live_capture import LivePacketCapture, PacketRecord, ScanHeuristic
 from dashboard.traffic_safety import flow_is_allowed
 
+LAN_ALLOWLIST = (ipaddress.ip_network("172.20.0.0/16"),)
+
 
 def packet(timestamp, source, destination, port=0, protocol=1):
     return PacketRecord(
@@ -25,7 +27,9 @@ def packet(timestamp, source, destination, port=0, protocol=1):
 
 
 def test_six_distinct_hosts_trigger_host_discovery_rule():
-    detector = ScanHeuristic(distinct_hosts=5, window_seconds=2.0)
+    detector = ScanHeuristic(
+        distinct_hosts=5, window_seconds=2.0, allowed_networks=LAN_ALLOWLIST
+    )
     alerts = [
         detector.process(packet(index * 0.1, "172.20.10.4", f"172.20.10.{10 + index}"))
         for index in range(6)
@@ -35,6 +39,11 @@ def test_six_distinct_hosts_trigger_host_discovery_rule():
     assert len(emitted) == 1
     assert emitted[0]["alert_type"] == "Possible host discovery (rule-based)"
     assert emitted[0]["distinct_count"] == 5
+    assert emitted[0]["target_ips"] == [
+        "172.20.10.10", "172.20.10.11", "172.20.10.12",
+        "172.20.10.13", "172.20.10.14",
+    ]
+    assert "Counted targets:" in emitted[0]["explanation"]
     assert emitted[0]["protocol_mix"] == "ICMP"
     assert "172.20.10.4" in emitted[0]["explanation"]
     assert "2 s" in emitted[0]["explanation"]
@@ -42,7 +51,9 @@ def test_six_distinct_hosts_trigger_host_discovery_rule():
 
 
 def test_three_distinct_hosts_do_not_trigger():
-    detector = ScanHeuristic(distinct_hosts=5, window_seconds=2.0)
+    detector = ScanHeuristic(
+        distinct_hosts=5, window_seconds=2.0, allowed_networks=LAN_ALLOWLIST
+    )
     alerts = [
         detector.process(packet(index * 0.1, "172.20.10.4", f"172.20.10.{10 + index}"))
         for index in range(3)
@@ -52,7 +63,10 @@ def test_three_distinct_hosts_do_not_trigger():
 
 
 def test_distinct_ports_on_one_host_trigger_port_scan_rule():
-    detector = ScanHeuristic(distinct_hosts=20, distinct_ports=10, window_seconds=2.0)
+    detector = ScanHeuristic(
+        distinct_hosts=20, distinct_ports=10, window_seconds=2.0,
+        allowed_networks=LAN_ALLOWLIST,
+    )
     alerts = [
         detector.process(
             packet(index * 0.1, "172.20.10.4", "172.20.10.2", 20 + index, protocol=6)
@@ -69,7 +83,9 @@ def test_distinct_ports_on_one_host_trigger_port_scan_rule():
 
 
 def test_only_one_rule_alert_per_source_per_sliding_window():
-    detector = ScanHeuristic(distinct_hosts=5, window_seconds=2.0)
+    detector = ScanHeuristic(
+        distinct_hosts=5, window_seconds=2.0, allowed_networks=LAN_ALLOWLIST
+    )
     first_alerts = [
         detector.process(packet(index * 0.1, "172.20.10.4", f"172.20.10.{10 + index}"))
         for index in range(6)
@@ -99,6 +115,7 @@ def test_capture_filter_excludes_multicast_and_link_local_from_heuristic(
         interface="lo",
         address_filter=lambda source, dest: flow_is_allowed(source, dest),
         scan_distinct_hosts=5,
+        scan_allowlist=LAN_ALLOWLIST,
     )
     for index in range(6):
         capture._on_packet(packet(index * 0.1, "172.20.10.4", destination))
@@ -117,7 +134,10 @@ def test_demo_host_filter_is_respected_before_scan_counting(monkeypatch):
             source, dest, demo_only=True, demo_hosts=demo_hosts
         ),
         scan_distinct_hosts=5,
+        scan_allowlist=LAN_ALLOWLIST,
     )
+    capture.arp_demo_only = True
+    capture.arp_demo_hosts = demo_hosts
     for index in range(6):
         capture._on_packet(
             packet(index * 0.1, "172.20.10.4", f"172.20.10.{20 + index}")
@@ -130,6 +150,7 @@ def test_demo_host_filter_is_respected_before_scan_counting(monkeypatch):
     alerts = capture.poll_rule_alerts()
     assert len(alerts) == 1
     assert alerts[0]["source_ip"] == "172.20.10.4"
+    assert capture.metrics["packets_dropped_demo_hosts"] == 6
 
 
 def test_dashboard_rule_alert_is_separate_from_model_alert():
@@ -155,7 +176,9 @@ def test_dashboard_rule_alert_is_separate_from_model_alert():
 def test_arp_who_has_sweep_triggers_after_six_distinct_targets():
     from scapy.all import ARP, Ether
 
-    detector = ScanHeuristic(distinct_hosts=5, window_seconds=2.0)
+    detector = ScanHeuristic(
+        distinct_hosts=5, window_seconds=2.0, allowed_networks=LAN_ALLOWLIST
+    )
     for index in range(6):
         packet = Ether(src="00:11:22:33:44:55") / ARP(op=1, hwsrc="00:11:22:33:44:55", psrc="172.20.10.4", pdst=f"172.20.10.{10 + index}")
         alert = detector.process_arp_request("172.20.10.4", "00:11:22:33:44:55", f"172.20.10.{10 + index}", 0.1 * index)
@@ -167,6 +190,156 @@ def test_arp_who_has_sweep_triggers_after_six_distinct_targets():
     assert emitted["protocol_mix"] == "ARP"
     assert "172.20.10.4" in emitted["explanation"]
     assert "No block recommendation" in emitted["explanation"]
+
+
+def test_ip_host_discovery_ignores_public_destinations():
+    from scapy.all import Ether, IP, TCP
+
+    from dashboard.live_capture import packet_to_record
+
+    detector = ScanHeuristic(
+        distinct_hosts=5, allowed_networks=(ipaddress.ip_network("192.168.1.0/24"),)
+    )
+    alerts = []
+    for index in range(6):
+        raw = Ether(dst="00:11:22:33:44:55") / IP(
+            src="192.168.1.37", dst=f"8.8.{index}.8"
+        ) / TCP(dport=443)
+        alerts.append(detector.process(packet_to_record(raw, timestamp=index * 0.1)))
+
+    assert all(alert is None for alert in alerts)
+
+
+def test_ip_host_discovery_counts_only_allowlisted_lan_targets_and_stores_them():
+    from scapy.all import Ether, IP, TCP
+
+    from dashboard.live_capture import packet_to_record
+
+    allowlist = (ipaddress.ip_network("192.168.1.0/24"),)
+    detector = ScanHeuristic(distinct_hosts=5, allowed_networks=allowlist)
+    emitted = None
+    for index in range(6):
+        raw = Ether(dst="00:11:22:33:44:55") / IP(
+            src="192.168.1.37", dst=f"192.168.1.{20 + index}"
+        ) / TCP(dport=443)
+        emitted = detector.process(packet_to_record(raw, timestamp=index * 0.1)) or emitted
+
+    assert emitted is not None
+    assert emitted["alert_type"] == "Possible host discovery (rule-based)"
+    assert emitted["distinct_count"] == 5
+    assert emitted["target_ips"] == [
+        "192.168.1.20", "192.168.1.21", "192.168.1.22",
+        "192.168.1.23", "192.168.1.24",
+    ]
+    assert all(
+        ipaddress.ip_address(target).is_private
+        and ipaddress.ip_address(target) in allowlist[0]
+        for target in emitted["target_ips"]
+    )
+
+
+def test_three_lan_targets_plus_ten_public_targets_do_not_trigger_host_discovery():
+    from scapy.all import Ether, IP, TCP
+
+    from dashboard.live_capture import packet_to_record
+
+    detector = ScanHeuristic(
+        distinct_hosts=5,
+        allowed_networks=(ipaddress.ip_network("192.168.1.0/24"),),
+    )
+    alerts = []
+    destinations = [
+        "192.168.1.20", "192.168.1.21", "192.168.1.22",
+        *(f"8.8.{index}.8" for index in range(10)),
+    ]
+    for index, destination in enumerate(destinations):
+        raw = Ether(dst="00:11:22:33:44:55") / IP(
+            src="192.168.1.37", dst=destination
+        ) / TCP(dport=443)
+        alerts.append(detector.process(packet_to_record(raw, timestamp=index * 0.1)))
+
+    assert not any(
+        alert and alert["alert_type"] == "Possible host discovery (rule-based)"
+        for alert in alerts
+    )
+
+
+def test_ip_scan_scope_ignores_multicast_link_local_broadcast_and_out_of_allowlist():
+    from scapy.all import Ether, IP, TCP
+
+    from dashboard.live_capture import packet_to_record
+
+    detector = ScanHeuristic(
+        distinct_hosts=5,
+        allowed_networks=(ipaddress.ip_network("192.168.1.0/24"),),
+    )
+    destinations = [
+        "224.0.0.251",
+        "169.254.1.8",
+        "255.255.255.255",
+        "192.168.2.10",
+    ] * 2
+    alerts = []
+    for index, destination in enumerate(destinations):
+        raw = Ether(dst="00:11:22:33:44:55") / IP(
+            src="192.168.1.37", dst=destination
+        ) / TCP(dport=443)
+        alerts.append(detector.process(packet_to_record(raw, timestamp=index * 0.1)))
+
+    assert alerts == [None] * len(destinations)
+
+
+def test_local_host_rule_is_independent_of_public_drop_setting():
+    from scapy.all import Ether, IP, TCP
+
+    import dashboard.live_capture as capture_module
+    from dashboard.traffic_safety import flow_is_allowed
+
+    emitted_by_setting = []
+    for drop_public in (False, True):
+        capture = LivePacketCapture(
+            interface="lo",
+            address_filter=lambda source, dest, setting=drop_public: flow_is_allowed(
+                source,
+                dest,
+                allowlist=(ipaddress.ip_network("192.168.1.0/24"),),
+                drop_public=setting,
+            ),
+            scan_distinct_hosts=5,
+            scan_allowlist=(ipaddress.ip_network("192.168.1.0/24"),),
+        )
+        for index in range(6):
+            raw = Ether(dst="00:11:22:33:44:55") / IP(
+                src="192.168.1.37", dst=f"192.168.1.{30 + index}"
+            ) / TCP(dport=443)
+            capture._on_packet(raw)
+            capture.last_packet_time = index * 0.1
+        emitted_by_setting.extend(capture.poll_rule_alerts())
+
+    assert len(emitted_by_setting) == 2
+    assert emitted_by_setting[0]["target_ips"] == emitted_by_setting[1]["target_ips"]
+
+
+def test_ip_host_rule_target_list_is_capped():
+    from scapy.all import Ether, IP, TCP
+
+    from dashboard.live_capture import packet_to_record
+
+    detector = ScanHeuristic(
+        distinct_hosts=25,
+        allowed_networks=(ipaddress.ip_network("192.168.0.0/16"),),
+    )
+    emitted = None
+    for index in range(25):
+        raw = Ether(dst="00:11:22:33:44:55") / IP(
+            src="192.168.1.37", dst=f"192.168.{index // 250}.{index % 250 + 1}"
+        ) / TCP(dport=443)
+        emitted = detector.process(packet_to_record(raw, timestamp=index * 0.05)) or emitted
+
+    assert emitted is not None
+    assert len(emitted["target_ips"]) == 20
+    assert emitted["targets_truncated"] is True
+    assert "list capped at 20" in emitted["explanation"]
 
 
 def test_arp_request_replies_and_gratuitous_arp_are_ignored():
@@ -229,3 +402,22 @@ def test_empty_alert_state_messages_and_hidden_withheld_count():
     assert get_visible_alerts(alerts) == []
     msg = make_empty_alert_message(alerts)
     assert "2 flows withheld" in msg
+
+
+def test_benign_calibration_flushes_and_processes_open_flows():
+    from calibrate_benign import flush_open_capture
+
+    capture = LivePacketCapture(interface="lo")
+    capture.assembler.add_packet(packet(
+        1.0, "192.168.1.37", "192.168.1.20", port=443, protocol=6
+    ))
+    processed_flows = []
+    processed_rules = []
+
+    flush_open_capture(capture, processed_flows.extend, processed_rules.extend)
+
+    assert len(processed_flows) == 1
+    assert processed_flows[0].packet_count == 1
+    assert processed_rules == []
+    assert capture.metrics["ip_flows_built"] == 1
+    assert capture.assembler.flows == {}

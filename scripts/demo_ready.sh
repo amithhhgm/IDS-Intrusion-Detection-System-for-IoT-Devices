@@ -87,24 +87,120 @@ else
 fi
 
 baseline_report="${XAI_IDS_BENIGN_CALIBRATION_REPORT:-}"
+stress_report="${XAI_IDS_BENIGN_STRESS_REPORT:-}"
+max_age_hours="${XAI_IDS_BENIGN_STRESS_MAX_AGE_HOURS:-24}"
+set +e
+baseline_results="$("$ROOT_DIR/venv/bin/python" - "$baseline_report" "$stress_report" "$max_age_hours" <<'PY'
+import glob
+import json
+import os
+import sys
+from datetime import datetime, timezone
+
+production_path, stress_path, max_age_raw = sys.argv[1:]
+try:
+    max_age_hours = float(max_age_raw)
+    if max_age_hours <= 0:
+        raise ValueError
+except ValueError:
+    print("benign stress baseline: FAILED (max age must be a positive number of hours)")
+    print("false")
+    print("false")
+    raise SystemExit(0)
+
+def read_report(path):
+    try:
+        with open(path, encoding="utf-8") as report_file:
+            report = json.load(report_file)
+        return report if isinstance(report, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+production_ok = False
+if not production_path:
+    print("production baseline: NOT PROVIDED (set XAI_IDS_BENIGN_CALIBRATION_REPORT)")
+else:
+    production = read_report(production_path)
+    if production is None:
+        print("production baseline: FAILED (report missing or invalid)")
+    elif (
+        production.get("baseline_mode") != "production"
+        or production.get("effective_drop_public") is not True
+        or production.get("effective_demo_hosts_only") is not True
+    ):
+        print("production baseline: FAILED (report was not captured with production filters enabled)")
+    elif production.get("capture_error") is not None or production.get("packets_captured", 0) <= 0:
+        print("production baseline: FAILED (capture error or no packets captured)")
+    else:
+        flows = production.get("flow_count", 0)
+        if flows == 0:
+            arp = production.get("arp_packets_seen", "not recorded")
+            accepted_ip = production.get("ip_packets_passed_filters", "not recorded")
+            print(
+                f"production baseline: capture working; flows=0 "
+                f"(ARP packets={arp}, IP packets passed filters={accepted_ip}; "
+                "no complete IP flow was assembled)"
+            )
+        else:
+            print(f"production baseline: capture working; flows={flows}")
+        production_ok = True
+
+if not stress_path:
+    candidates = glob.glob(os.path.join("reports", "benign_stress_calibration_*.json"))
+    def report_time(path):
+        report = read_report(path)
+        try:
+            timestamp = datetime.fromisoformat(report["created_at"])
+            return timestamp.replace(tzinfo=timezone.utc) if timestamp.tzinfo is None else timestamp
+        except (TypeError, KeyError, ValueError):
+            return datetime.min.replace(tzinfo=timezone.utc)
+    stress_path = max(candidates, key=report_time) if candidates else ""
+
+stress_ok = False
+if not stress_path:
+    print("stress baseline: NOT PROVIDED (run calibrate_benign.py --stress)")
+else:
+    stress = read_report(stress_path)
+    if stress is None or stress.get("baseline_mode") != "stress":
+        print("stress baseline: FAILED (report missing, invalid, or not a stress measurement)")
+    else:
+        try:
+            generated = datetime.fromisoformat(stress["created_at"])
+            generated = generated.replace(tzinfo=timezone.utc) if generated.tzinfo is None else generated
+            age_hours = (datetime.now(timezone.utc) - generated).total_seconds() / 3600
+            recent = 0 <= age_hours <= max_age_hours
+        except (KeyError, TypeError, ValueError):
+            recent = False
+            age_hours = None
+        flow_count = stress.get("flow_count", 0)
+        minimum = stress.get("minimum_flows", 50)
+        ml_alerts = stress.get("ml_attack_alert_count", stress.get("guarded_model_attack_alerts", -1))
+        rule_alerts = stress.get("shown_rule_alert_count", stress.get("rule_alert_count", -1))
+        if not recent:
+            age_text = "unknown" if age_hours is None else f"{age_hours:.2f} hours"
+            print(f"stress baseline: FAILED (stale or invalid timestamp; age={age_text})")
+        elif flow_count < minimum:
+            print(f"stress baseline: INCONCLUSIVE ({flow_count}/{minimum} minimum flows)")
+        elif stress.get("capture_error") is not None:
+            print("stress baseline: FAILED (capture error)")
+        elif ml_alerts != 0 or rule_alerts != 0:
+            print(f"stress baseline: FAILED (ML attack alerts={ml_alerts}, rule alerts={rule_alerts})")
+        else:
+            print(f"stress baseline: passed ({flow_count} flows; zero shown ML/rule alerts; age={age_hours:.2f} hours)")
+            stress_ok = True
+
+print(str(production_ok).lower())
+print(str(stress_ok).lower())
+PY
+)"
+baseline_status=$?
+set -e
+production_ready="$(printf '%s\n' "$baseline_results" | tail -n 2 | head -n 1)"
+stress_ready="$(printf '%s\n' "$baseline_results" | tail -n 1)"
+printf '%s\n' "$baseline_results" | sed '$d' | sed '$d' | sed 's/^/  /'
 baseline_ready=false
-if [[ -z "$baseline_report" ]]; then
-    printf '  benign baseline: NOT PROVIDED (set XAI_IDS_BENIGN_CALIBRATION_REPORT)\n'
-elif [[ ! -f "$baseline_report" ]]; then
-    printf '  benign baseline: report not found\n'
-else
-    set +e
-    "$ROOT_DIR/venv/bin/python" -c \
-        'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); raise SystemExit(0 if d.get("demo_ready") is True and d.get("guarded_attack_alerts") == 0 else 1)' \
-        "$baseline_report"
-    baseline_status=$?
-    set -e
-    if [[ "$baseline_status" -eq 0 ]]; then
-        baseline_ready=true
-        printf '  benign baseline: passed (no guarded attack classes)\n'
-    else
-        printf '  benign baseline: FAILED (attack class fired or report is incomplete)\n'
-    fi
+if [[ "$baseline_status" -eq 0 && "$production_ready" == true && "$stress_ready" == true ]]; then
+    baseline_ready=true
 fi
 
 set +e
@@ -118,7 +214,7 @@ verdict=""
 if [[ "$ui_ready" != true ]]; then
     verdict='DEMO NOT READY: sidebar defaults or withheld-flows counter are not confirmed'
 elif [[ "$baseline_ready" != true ]]; then
-    verdict='DEMO NOT READY: benign baseline is missing or failed'
+    verdict='DEMO NOT READY: production or stress benign baseline is missing, failed, inconclusive, or stale'
 elif [[ "$preflight_status" -eq 0 ]]; then
     verdict='DEMO READY'
 else

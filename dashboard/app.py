@@ -447,6 +447,8 @@ def make_rule_alert(rule: dict) -> dict:
         "traffic_label": "Live",
         "alert_source": "Rule",
         "rule_alert": True,
+        "target_ips": rule.get("target_ips", []),
+        "targets_truncated": rule.get("targets_truncated", False),
         "needs_review": True,
         "needs_review_reason": (
             "A rule-based scan heuristic threshold was reached. Verify the traffic; "
@@ -693,6 +695,10 @@ def render_alert_stream(alerts: list, view: str):
                         f"</div>",
                         unsafe_allow_html=True
                     )
+                if alert.get("rule_alert") and alert.get("target_ips"):
+                    target_list = ", ".join(alert["target_ips"])
+                    suffix = " (capped)" if alert.get("targets_truncated") else ""
+                    st.caption(f"Counted target IPs{suffix}: {target_list}")
         else:
             # Non-Technical View: Only severity badge + LLM summary
             if label != 0:
@@ -1042,6 +1048,7 @@ def main():
                     scan_distinct_hosts=LIVE_SCAN_DISTINCT_HOSTS,
                     scan_distinct_ports=LIVE_SCAN_DISTINCT_PORTS,
                     scan_window_seconds=LIVE_SCAN_WINDOW_SECONDS,
+                    scan_allowlist=allowlist,
                 )
                 capture.arp_allowlist = allowlist
                 capture.arp_denylist = denylist

@@ -275,10 +275,15 @@ guard.
 
 Live capture separately emits **Rule | Live** review alerts when a source
 contacts at least five distinct destination IPs or ten distinct TCP/UDP ports
-on one destination host within the configured sliding window. These are
-heuristics, not a trained detector. Explanations include source, counts, window,
-and protocol mix; they do not recommend blocking. The existing address and
-demo-host filters are applied before these counters.
+on one destination host within the configured sliding window. The IP host and
+port rules count only private destination addresses inside
+`XAI_IDS_CAPTURE_ALLOWLIST`; public, multicast, link-local, broadcast, and
+out-of-allowlist destinations never contribute, even if public-endpoint
+dropping is disabled. This local-network scope is part of the heuristic itself,
+not a side effect of the packet filters. Explanations, stored alerts, and JSON
+and CSV exports retain the counted targets (up to 20 addresses in the alert
+target list). These are heuristics, not a trained detector, and do not
+recommend blocking.
 
 The live stream shows only model attack predictions at or above the existing
 70% confidence threshold that pass the live semantic checks, plus **Rule | Live**
@@ -310,29 +315,66 @@ monitor is in the demo-host list.
 This is intentionally separate from the ML/OOD path and does not change the
 trained model, OOD guard, confidence threshold, or auth logic.
 
-Capture a presumed-benign sample and report raw model false positives plus the
-guarded outcomes (no automatic retraining):
+The demo-ready gate uses two separate measurements. The production-settings
+baseline proves capture is working with public-endpoint dropping and
+demo-host-only filtering still enabled; it remains a valid capture check when
+no complete flows are produced, but zero flows do not measure classifier false
+positives. The stress baseline disables only those two endpoint filters for
+that calibration process, preserving multicast/link-local filtering, the OOD
+guard, semantic rules, confidence threshold, de-duplication, rate limit, and
+rule heuristics. Stress is measurement-only and is never a production setting.
+It is inconclusive below 50 flows, fails on any shown ML attack or rule alert,
+and must be no more than 24 hours old for the gate to pass.
+
+Capture a production-settings baseline:
 
 ```bash
 ./venv/bin/python calibrate_benign.py --minutes 5 --interface wlp8s0 \
-	--bpf-filter 'host 172.20.10.4 and not multicast and not broadcast'
+  --output reports/benign_production_calibration.json
 ```
 
-Use `--include-features` to include raw vectors in the JSON report. Verify the
-capture window is actually benign before interpreting its false-positive rate.
-Adding vetted laptop samples as an extra benign class is a separate, manual
-training decision; calibration never changes the model.
+Capture the stress measurement with process-local overrides only:
 
-The readiness check requires a passing calibration report:
+```bash
+XAI_IDS_DROP_PUBLIC=false XAI_IDS_DEMO_HOSTS_ONLY=false \
+  ./venv/bin/python calibrate_benign.py --stress --minutes 5 \
+  --minimum-flows 50 --interface wlp8s0 \
+  --output reports/benign_stress_calibration_$(date +%Y%m%d_%H%M%S).json
+```
+
+The stress mode records the overrides in its report and does not mutate
+`config.py`, `.env`, or `.env.example`. Use `--include-features` only when raw
+vectors are specifically needed. Both measurements assume captured traffic
+was benign; calibration never changes the model.
+
+The readiness check requires a working production capture report and the most
+recent passing stress report:
 
 ```bash
 XAI_IDS_BENIGN_CALIBRATION_REPORT=reports/benign_calibration.json \
   ./scripts/demo_ready.sh
 ```
 
-The calibration requires capture permission. It must run on the monitor laptop
-while idle and must report zero guarded ML attack-class or rule-based alerts to pass the demo-ready
-check.
+Set `XAI_IDS_BENIGN_STRESS_REPORT` to select a stress report explicitly; if it
+is unset, the gate selects the newest `reports/benign_stress_calibration_*.json`.
+The maximum age defaults to 24 hours and can be raised with
+`XAI_IDS_BENIGN_STRESS_MAX_AGE_HOURS`. The production baseline requires packets
+and no capture error, not a positive flow count. Its report distinguishes ARP
+and accepted IP packets so a zero-flow result is visible. Stress requires at
+least 50 flows and zero shown ML attack or rule alerts. Neither result proves
+the laptop was idle; verify the capture conditions yourself.
+
+In the prior five-minute run, the report did not include ARP or accepted-IP
+counts, so the roughly 84 packets not assigned to the public/multicast/link-local
+drop counters cannot be classified retrospectively. No completed flow reached
+the classifier in that report. Scapy also emitted 60 warnings of the form
+`Socket <L2ListenSocket ...> failed with 'proto'. It was closed.` Scapy logs
+these when its receive/session loop catches an exception and closes that
+socket; the warning is not evidence of a truncated packet, but packets on a
+closed socket may be missed until capture resumes. This is a receive/dissection
+warning, not a failure to open the capture socket, so the capture socket setup
+was not changed. The new report records ARP and accepted-IP counts for
+diagnosis.
 
 The live sidebar's **Capture diagnostics** expander is read-only and reports
 packets captured, multicast/link-local/public/demo-host/BPF drops, ARP packets,
@@ -578,13 +620,18 @@ The random state is `42`. Configuration lives in `config.py`, including row caps
 1. Confirm the monitor interface and demo-host IP list are correct. Live-mode
    defaults keep Demo hosts only, public-endpoint dropping, and the OOD guard
    enabled.
-2. Capture an idle benign baseline with
-   `./venv/bin/python calibrate_benign.py --minutes 5 --interface <interface>`
-   while capture permission is available.
-3. Set `XAI_IDS_BENIGN_CALIBRATION_REPORT` to the resulting report and run
-   `./scripts/demo_ready.sh`. It fails if the report is missing, incomplete, or
-   contains any guarded ML attack-class or rule-based alert.
-4. Real attack detection validation needs an isolated second test laptop and a
+2. Capture a production-settings baseline with
+   `./venv/bin/python calibrate_benign.py --minutes 5 --interface <interface>`.
+   It must capture packets without a fatal error. Zero flows are reported
+   explicitly and do not establish model false-positive behavior.
+3. Capture a separate stress baseline with the `--stress` flag and at least
+   50 flows. It disables public-endpoint dropping and demo-host-only filtering
+   only for that process; it must produce zero shown ML attack and rule alerts.
+4. Set `XAI_IDS_BENIGN_CALIBRATION_REPORT` to the production report and, if
+   needed, `XAI_IDS_BENIGN_STRESS_REPORT` to a stress report. Run
+   `./scripts/demo_ready.sh`; the stress report must be no older than 24 hours
+   by default. The gate requires both reports and does not loosen live defaults.
+5. Real attack detection validation needs an isolated second test laptop and a
    user-configured capture capability; do not run scans against public or
    third-party systems.
 
@@ -624,6 +671,10 @@ Neither option is enabled automatically by the launcher.
   flows rather than converting them into alerts.
 - **No benign calibration report:** calibration needs capture permission and
   an idle monitor laptop; a report cannot be inferred from offline datasets.
+  A production report with zero flows only confirms packets were captured. The
+  separate 50-flow stress measurement assesses the ML/OOD/semantic path; its
+  temporary filter overrides are measurement-only and must not be used for
+  normal live capture.
 
 ## Known limitations and viva notes
 
