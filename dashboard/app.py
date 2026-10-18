@@ -63,6 +63,14 @@ LOW_CONFIDENCE_THRESHOLD = float(os.getenv("XAI_IDS_CONFIDENCE_THRESHOLD", "0.70
 WITHHELD_FLOWS_METRIC_LABEL = (
     "N flows withheld (out-of-distribution or low confidence)"
 )
+WEAK_DASHBOARD_PASSWORD_DIGESTS = {
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8",
+    "8c6976e5b5410415bde908bd4dee15dfb167a9c873fc4bb8a81f6f2ab448a918",
+    "240be518fabd2724ddb6f04eeb1da5967448d7e831c08c8fa822809f74c720a9",
+    "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b",
+    "66cd9688a2ae068244ea01e70f0e230f5623b7fa4cdecb65070a09ec06452262",
+}
 
 
 def should_hide_noisy_alert(alert: dict) -> bool:
@@ -179,10 +187,16 @@ def verify_dashboard_password(password: str, configured_hash: Optional[str]) -> 
     """Compare a dashboard password against a SHA-256 hash without logging secrets."""
     if not configured_hash:
         return False
-    if password.strip() in {"", "password", "admin", "admin123", "secret", "dashboard"}:
+    if hashlib.sha256(password.strip().encode("utf-8")).hexdigest() in WEAK_DASHBOARD_PASSWORD_DIGESTS:
         return False
     candidate = hashlib.sha256(password.encode("utf-8")).hexdigest()
     return hmac.compare_digest(candidate, configured_hash)
+
+
+def login_attempts_locked_out(failures: list[float], now: Optional[float] = None) -> bool:
+    current_time = time.time() if now is None else now
+    failures[:] = [timestamp for timestamp in failures if current_time - timestamp < 300]
+    return len(failures) >= 5
 
 
 def require_dashboard_login() -> bool:
@@ -197,9 +211,7 @@ def require_dashboard_login() -> bool:
         return False
 
     failures = st.session_state.setdefault("login_failures", [])
-    now = time.time()
-    failures[:] = [ts for ts in failures if now - ts < 300]
-    if len(failures) >= 5:
+    if login_attempts_locked_out(failures):
         st.error("Too many failed login attempts. Please wait 5 minutes before retrying.")
         return False
 
@@ -300,12 +312,14 @@ def init_state():
 @st.cache_resource
 def load_models():
     """Load all models once and cache."""
+    from dashboard.artifact_integrity import verify_artifacts
     from models.lightgbm_model import LightGBMDetector
     from models.onnx_export import ONNXInferenceEngine
     from data.preprocessing import load_scaler
     from xai.shap_explainer import TreeSHAPExplainer
     from xai.llm_explainer import LLMExplainer
 
+    verify_artifacts()
     lgbm = LightGBMDetector()
     try:
         lgbm.load()

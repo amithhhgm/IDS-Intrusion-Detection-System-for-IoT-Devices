@@ -26,6 +26,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from config import LABEL_MAP, LOG_DIR, MODEL_DIR
+from dashboard.artifact_integrity import verify_artifacts
 from dashboard.production import configure_json_logging, read_capture_status
 from data.schema import FEATURE_NAMES
 from data.preprocessing import load_scaler, scale
@@ -193,6 +194,7 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
 @app.on_event("startup")
 def load_models():
     logger.info("Loading models...")
+    verify_artifacts()
     lgbm = LightGBMDetector()
     try:
         lgbm.load()

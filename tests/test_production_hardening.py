@@ -297,3 +297,30 @@ def test_capture_status_is_available_for_health_checks(tmp_path):
     publish_capture_status(status_path, status)
 
     assert read_capture_status(status_path) == status
+
+
+def test_artifact_integrity_verifies_hashes_and_refuses_missing_or_changed_files(tmp_path):
+    import json
+    import hashlib
+
+    from dashboard.artifact_integrity import REQUIRED_ARTIFACTS, verify_artifacts
+
+    models = tmp_path / "models"
+    models.mkdir()
+    hashes = {}
+    for name in REQUIRED_ARTIFACTS:
+        contents = f"fake artifact {name}".encode()
+        (models / name).write_bytes(contents)
+        hashes[name] = hashlib.sha256(contents).hexdigest()
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"algorithm": "sha256", "artifacts": hashes}))
+
+    assert set(verify_artifacts(manifest, models)) == set(REQUIRED_ARTIFACTS)
+
+    (models / REQUIRED_ARTIFACTS[0]).write_bytes(b"changed fake artifact")
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        verify_artifacts(manifest, models)
+
+    (models / REQUIRED_ARTIFACTS[0]).unlink()
+    with pytest.raises(RuntimeError, match="required artifact is missing"):
+        verify_artifacts(manifest, models)

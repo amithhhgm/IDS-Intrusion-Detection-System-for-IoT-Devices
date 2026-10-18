@@ -5,6 +5,34 @@ ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 printf 'Readiness check: scripts/demo_ready.sh | capture cleanup: scripts/revoke_capture.sh\n' >&2
 
+is_weak_password_hash() {
+    case "${1,,}" in
+        e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855|\
+        5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8|\
+        8c6976e5b5410415bde908bd4dee15dfb167a9c873fc4bb8a81f6f2ab448a918|\
+        240be518fabd2724ddb6f04eeb1da5967448d7e831c08c8fa822809f74c720a9|\
+        2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b|\
+        66cd9688a2ae068244ea01e70f0e230f5623b7fa4cdecb65070a09ec06452262)
+            return 0
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+validate_dashboard_password() {
+    local password_value="$1"
+    local digest
+    if (( ${#password_value} < 12 )); then
+        printf '%s\n' 'Dashboard password must be at least 12 characters.' >&2
+        return 1
+    fi
+    digest="$(printf '%s' "$password_value" | sha256sum | cut -d ' ' -f 1)"
+    if is_weak_password_hash "$digest"; then
+        printf '%s\n' 'A weak or default dashboard password is not allowed.' >&2
+        return 1
+    fi
+}
+
 load_env_file() {
     local env_file="$ROOT_DIR/.env"
     [[ -f "$env_file" ]] || return 0
@@ -96,6 +124,7 @@ if [[ "$reset_password" -eq 1 ]]; then
         printf '%s\n' 'Passwords do not match; .env was not changed.' >&2
         exit 1
     fi
+    validate_dashboard_password "$password" || exit 1
 
     password_hash="$(printf '%s' "$password" | sha256sum | cut -d ' ' -f 1)"
     unset password confirmation
@@ -151,6 +180,17 @@ print_live_capture_status() {
 
 load_env_file
 
+if [[ -n "${XAI_IDS_DASHBOARD_PASSWORD_HASH:-}" ]]; then
+    if [[ ! "$XAI_IDS_DASHBOARD_PASSWORD_HASH" =~ ^[[:xdigit:]]{64}$ ]]; then
+        printf '%s\n' 'Dashboard password hash must be a 64-character SHA-256 hex digest.' >&2
+        exit 1
+    fi
+    if is_weak_password_hash "$XAI_IDS_DASHBOARD_PASSWORD_HASH"; then
+        printf '%s\n' 'A weak or default dashboard password hash is not allowed.' >&2
+        exit 1
+    fi
+fi
+
 if [[ "${XAI_IDS_PRINT_LIVE_CAPTURE_STATUS:-0}" =~ ^(1|true|yes|on)$ ]]; then
     print_live_capture_status
 fi
@@ -163,6 +203,7 @@ if [[ -z "${XAI_IDS_DASHBOARD_PASSWORD_HASH:-}" ]]; then
             printf 'Dashboard password cannot be empty.\n' >&2
             exit 1
         fi
+        validate_dashboard_password "$password" || exit 1
         XAI_IDS_DASHBOARD_PASSWORD_HASH="$(printf '%s' "$password" | sha256sum | cut -d ' ' -f 1)"
         unset password
         export XAI_IDS_DASHBOARD_PASSWORD_HASH

@@ -21,8 +21,8 @@ def _make_isolated_project(tmp_path):
     streamlit.write_text(
         '''#!/usr/bin/env bash
 case "${XAI_IDS_DASHBOARD_PASSWORD_HASH:-}" in
-  env-sentinel) printf 'source=environment\\n' ;;
-  file-sentinel) printf 'source=file\\n' ;;
+  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa) printf 'source=environment\\n' ;;
+  bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb) printf 'source=file\\n' ;;
   *) printf 'source=missing\\n' ;;
 esac
 if [[ "${FAKE_PRINT_LIVE_ENV:-}" == true ]]; then
@@ -102,9 +102,12 @@ def test_launcher_fails_fast_without_hash_on_noninteractive_stdin(tmp_path):
 
 def test_launcher_prefers_environment_hash_to_env_file(tmp_path):
     project, launcher = _make_isolated_project(tmp_path)
-    (project / ".env").write_text("XAI_IDS_DASHBOARD_PASSWORD_HASH=file-sentinel\n")
+    (project / ".env").write_text(
+        "XAI_IDS_DASHBOARD_PASSWORD_HASH="
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"
+    )
     environment = os.environ.copy()
-    environment["XAI_IDS_DASHBOARD_PASSWORD_HASH"] = "env-sentinel"
+    environment["XAI_IDS_DASHBOARD_PASSWORD_HASH"] = "a" * 64
 
     result = subprocess.run(
         ["bash", str(launcher)],
@@ -124,7 +127,8 @@ def test_launcher_prefers_environment_hash_to_env_file(tmp_path):
 def test_launcher_reads_env_file_without_prompting(tmp_path):
     project, launcher = _make_isolated_project(tmp_path)
     (project / ".env").write_text(
-        'export XAI_IDS_DASHBOARD_PASSWORD_HASH="file-sentinel"\n'
+        'export XAI_IDS_DASHBOARD_PASSWORD_HASH="'
+        + "b" * 64 + '"\n'
     )
     environment = os.environ.copy()
     environment.pop("XAI_IDS_DASHBOARD_PASSWORD_HASH", None)
@@ -149,7 +153,7 @@ def test_launcher_loads_live_settings_safely_with_environment_precedence(tmp_pat
     project, launcher = _make_isolated_project(tmp_path)
     marker = tmp_path / "env-code-ran"
     (project / ".env").write_text(
-        "XAI_IDS_DASHBOARD_PASSWORD_HASH=file-sentinel\n"
+        "XAI_IDS_DASHBOARD_PASSWORD_HASH=" + "b" * 64 + "\n"
         "XAI_IDS_LIVE_CAPTURE_MODE=true\n"
         "XAI_IDS_DEMO_HOSTS_ONLY=true\n"
         "XAI_IDS_DROP_PUBLIC=true\n"
@@ -211,7 +215,7 @@ def test_launcher_loads_live_settings_safely_with_environment_precedence(tmp_pat
         f"denylist=$(touch {marker})",
     ]
     assert not marker.exists()
-    assert "file-sentinel" not in result.stdout + result.stderr
+    assert "b" * 64 not in result.stdout + result.stderr
 
 
 def test_setcap_option_only_prints_the_command(tmp_path):
@@ -321,3 +325,39 @@ def test_password_reset_warns_about_exported_hash_override(tmp_path):
     assert b"XAI_IDS_DASHBOARD_PASSWORD_HASH overrides .env" in output
     assert b"unset XAI_IDS_DASHBOARD_PASSWORD_HASH" in output
     assert password.encode("utf-8") not in output
+
+
+def test_password_reset_rejects_short_password_without_changing_env(tmp_path):
+    project, launcher = _make_isolated_project(tmp_path)
+    env_file = project / ".env"
+    original = b"KEEP=value\n"
+    env_file.write_bytes(original)
+
+    returncode, output = _run_password_reset(project, launcher, "short", "short")
+
+    assert returncode == 1
+    assert b"at least 12 characters" in output
+    assert b"short" not in output
+    assert env_file.read_bytes() == original
+
+
+def test_launcher_rejects_weak_default_hash_without_echoing_it(tmp_path):
+    project, launcher = _make_isolated_project(tmp_path)
+    weak_hash = hashlib.sha256(b"password").hexdigest()
+    environment = os.environ.copy()
+    environment["XAI_IDS_DASHBOARD_PASSWORD_HASH"] = weak_hash
+
+    result = subprocess.run(
+        ["bash", str(launcher)],
+        cwd=project,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=2,
+        env=environment,
+        check=False,
+    )
+
+    assert result.returncode == 1
+    assert "weak or default" in result.stderr
+    assert weak_hash not in result.stdout + result.stderr

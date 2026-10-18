@@ -213,6 +213,9 @@ def main():
     model.save_lgb_format()
     ood_guard = FeatureOODGuard.fit(df_train[FEATURE_NAMES].to_numpy())
     ood_guard.save()
+    from dashboard.artifact_integrity import write_artifact_manifest
+
+    write_artifact_manifest()
     logger.info("Saved live OOD reference from the unresampled training split")
     save_schema(preprocessor, sorted(validation["class_distribution"], key=int))
     logger.info("[7/8] Evaluating held-out test data")

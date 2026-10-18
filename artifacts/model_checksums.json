@@ -1,0 +1,8 @@
+{
+  "algorithm": "sha256",
+  "artifacts": {
+    "lightgbm_model.pkl": "a7863f43d219a4c103c71b893009f1b9f09dd09e6213f0f8f3f0528ef10d2564",
+    "scaler.pkl": "8243547e315e1de4452472649ec86763f09a96b583e885e8013e23c9c56d133d",
+    "live_ood_reference.pkl": "3eaf48c7d894e21ef4af5445e39f52ed4e8c2f0d3b330f039d7f962a14713156"
+  }
+}
