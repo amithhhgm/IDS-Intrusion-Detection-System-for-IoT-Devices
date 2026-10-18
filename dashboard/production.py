@@ -63,6 +63,11 @@ class JsonLogFormatter(logging.Formatter):
         return json.dumps(payload, sort_keys=True)
 
 
+def capture_status_path(default_path: Path) -> Path:
+    configured = os.getenv("XAI_IDS_CAPTURE_STATUS_PATH")
+    return Path(configured) if configured else default_path
+
+
 def configure_json_logging(
     log_dir: Path,
     *,

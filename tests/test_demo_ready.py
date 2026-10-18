@@ -1,4 +1,5 @@
 import os
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -17,7 +18,7 @@ def _make_demo_project(tmp_path):
 
     shutil.copyfile(ROOT / "scripts" / "demo_ready.sh", scripts_dir / "demo_ready.sh")
     fake_python = python_dir / "python"
-    fake_python.write_text("#!/usr/bin/env bash\nexit 0\n")
+    fake_python.write_text("#!/usr/bin/env bash\nexec python3 \"$@\"\n")
     fake_python.chmod(0o755)
     (dashboard_dir / "app.py").write_text(
         'WITHHELD_FLOWS_METRIC_LABEL = "N flows withheld (out-of-distribution or low confidence)"\n'
@@ -35,7 +36,7 @@ if [[ -n "${XAI_IDS_SKIP_CAPABILITY_CHECK:-}" ]]; then
 fi
 if [[ "${FAKE_PREFLIGHT_RESULT:-ready}" == missing-cap ]]; then
     printf 'ERROR: %s does not have cap_net_raw.\\n' "$ROOT_DIR/venv/bin/python"
-    printf 'One-time fix: sudo setcap cap_net_raw,cap_net_admin=eip "%s"\\n' "$ROOT_DIR/venv/bin/python"
+    printf 'Use the provided non-root systemd unit or Docker NET_RAW-only option for live capture.\\n'
     printf 'ERROR: live capture preflight cannot sniff without cap_net_raw.\\n'
     exit 1
 fi
@@ -59,7 +60,12 @@ printf 'Fake preflight passed\\n'
     return project, scripts_dir / "demo_ready.sh"
 
 
-def _run_demo_ready(project, script, result):
+def _run_demo_ready(project, script, result, guarded_attack_alerts=0):
+    baseline_path = project / "baseline.json"
+    baseline_path.write_text(json.dumps({
+        "demo_ready": guarded_attack_alerts == 0,
+        "guarded_attack_alerts": guarded_attack_alerts,
+    }))
     environment = os.environ.copy()
     for key in (
         "XAI_IDS_DASHBOARD_PASSWORD_HASH", "XAI_IDS_CAPTURE_INTERFACE",
@@ -70,6 +76,7 @@ def _run_demo_ready(project, script, result):
     ):
         environment.pop(key, None)
     environment["XAI_IDS_SKIP_CAPABILITY_CHECK"] = "true"
+    environment["XAI_IDS_BENIGN_CALIBRATION_REPORT"] = str(baseline_path)
     environment["FAKE_PREFLIGHT_RESULT"] = result
     return subprocess.run(
         ["bash", str(script)],
@@ -102,16 +109,38 @@ def test_demo_ready_reports_ready_with_effective_settings_and_no_secret(tmp_path
     assert "fake-ready-secret" not in result.stdout + result.stderr
 
 
-def test_demo_ready_reports_missing_venv_capability_without_running_sudo(tmp_path):
+def test_demo_ready_reports_least_privilege_option_when_capability_missing(tmp_path):
     project, script = _make_demo_project(tmp_path)
 
     result = _run_demo_ready(project, script, "missing-cap")
 
     assert result.returncode != 0
-    assert 'sudo setcap cap_net_raw,cap_net_admin=eip "' in result.stdout
-    assert "Cleanup reminder: scripts/revoke_capture.sh" in result.stdout
     assert result.stdout.splitlines()[-1] == (
-        "DEMO NOT READY: venv interpreter is missing cap_net_raw"
+        "DEMO NOT READY: configure the provided non-root systemd unit or Docker NET_RAW-only option for live capture"
     )
     assert "Unexpected capability-check bypass" not in result.stdout
     assert "fake-ready-secret" not in result.stdout + result.stderr
+
+
+def test_demo_ready_fails_when_benign_baseline_has_guarded_attack(tmp_path):
+    project, script = _make_demo_project(tmp_path)
+
+    result = _run_demo_ready(project, script, "ready", guarded_attack_alerts=1)
+
+    assert result.returncode != 0
+    assert "benign baseline: FAILED" in result.stdout
+    assert result.stdout.splitlines()[-1] == (
+        "DEMO NOT READY: benign baseline is missing or failed"
+    )
+
+
+def test_benign_calibration_uses_live_attack_gates():
+    from calibrate_benign import is_guarded_attack
+
+    assert is_guarded_attack(3, 0.70, False, False, False, False)
+    assert not is_guarded_attack(0, 0.99, False, False, False, False)
+    assert not is_guarded_attack(3, 0.69, False, False, False, False)
+    assert not is_guarded_attack(3, 0.99, True, False, False, False)
+    assert not is_guarded_attack(3, 0.99, False, True, False, False)
+    assert not is_guarded_attack(3, 0.99, False, False, True, False)
+    assert not is_guarded_attack(3, 0.99, False, False, False, True)

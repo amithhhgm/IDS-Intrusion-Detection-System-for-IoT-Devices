@@ -52,6 +52,7 @@ from dashboard.traffic_safety import (
 )
 from dashboard.production import (
     append_withheld_audit,
+    capture_status_path,
     configure_json_logging,
     export_alerts,
     make_alert_id,
@@ -127,12 +128,21 @@ def append_withheld_alert_log(alert: dict) -> None:
     append_withheld_audit(alert, ROOT / "logs" / "withheld_flows.jsonl")
 
 
-def dedupe_ml_alert(alert: dict, recent: dict[tuple[str, int], float]) -> bool:
+def dedupe_ml_alert(
+    alert: dict,
+    recent: dict[tuple[str, int], float],
+    *,
+    now: Optional[float] = None,
+) -> bool:
     """Suppress repeated model alerts per source IP and class for 30 seconds."""
-    if alert.get("rule_alert") or alert.get("source_ip") is None or "label" not in alert:
+    if (
+        alert.get("rule_alert")
+        or alert.get("source_ip") is None
+        or alert.get("label", 0) <= 0
+    ):
         return False
     key = (alert.get("source_ip"), int(alert["label"]))
-    now = time.time()
+    now = time.time() if now is None else now
     for stale_key, stale_ts in list(recent.items()):
         if now - stale_ts > 30.0:
             del recent[stale_key]
@@ -443,20 +453,6 @@ def render_sidebar():
     from dashboard.live_capture import detect_interface
 
     with st.sidebar:
-        st.image("https://via.placeholder.com/200x60?text=XAI-IDS", width=200)
-        st.markdown("---")
-
-        st.session_state["view"] = st.radio(
-            "👤 View mode",
-            ["Technical", "Non-Technical"],
-            index=0 if st.session_state["view"] == "Technical" else 1,
-        )
-
-        st.markdown("---")
-        st.markdown("### ⚙️ Settings")
-        refresh = st.slider("Refresh interval (s)", 1, 10, 2)
-        max_alerts = st.slider("Max alerts shown", 10, 200, 50)
-
         if st.session_state.get("demo_mode") and st.session_state.get("live_mode"):
             st.session_state["demo_mode"] = False
 
@@ -472,8 +468,6 @@ def render_sidebar():
             key="live_mode",
             on_change=on_live_mode_change,
         )
-        if demo_mode:
-            st.warning("DEMO DATA, NOT REAL TRAFFIC")
         interface = detect_interface()
         flow_timeout = 60.0
         bpf_filter = LIVE_CAPTURE_BPF
@@ -525,28 +519,19 @@ def render_sidebar():
                     st.warning("Demo hosts must be individual IP addresses, not CIDRs or subnets.")
             st.caption("Live mode uses real packets only; demo mode is ignored while enabled.")
 
-        st.markdown("---")
-        st.markdown("### 📊 System Status")
-        col1, col2, col3, col4 = st.columns(4)
-        with col1:
-            st.metric("Processed", st.session_state["n_processed"])
-        with col2:
-            st.metric("Detected",  st.session_state["n_detected"])
-        with col3:
-            st.metric("OOD withheld", st.session_state["n_ood"])
-        with col4:
-            st.metric(
-                WITHHELD_FLOWS_METRIC_LABEL,
-                st.session_state["n_withheld"],
-            )
-
         if live_mode and st.session_state.get("live_capture") is not None:
             capture = st.session_state["live_capture"]
             with st.expander("Capture diagnostics", expanded=False):
-                st.json(getattr(capture, "metrics", {}))
+                st.json({
+                    "capture_status": (
+                        "running" if capture.running else "stopped"
+                    ),
+                    "last_packet_time": capture.last_packet_time,
+                    **capture.metrics,
+                })
 
         return (
-            refresh, max_alerts, demo_mode, live_mode, interface, flow_timeout,
+            demo_mode, live_mode, interface, flow_timeout,
             bpf_filter, drop_public, demo_hosts_only, demo_hosts, ood_threshold,
             source_ip_windows, source_window_packets, source_window_seconds,
         )
@@ -913,11 +898,25 @@ def main():
         return
 
     (
-        refresh, max_alerts, demo_mode, live_mode, interface, flow_timeout,
+        demo_mode, live_mode, interface, flow_timeout,
         bpf_filter, drop_public, demo_hosts_only, demo_hosts_text, ood_threshold,
         source_ip_windows, source_window_packets, source_window_seconds,
     ) = render_sidebar()
     render_header()
+    if demo_mode:
+        st.warning("DEMO DATA, NOT REAL TRAFFIC")
+    view_column, refresh_column, limit_column = st.columns(3)
+    with view_column:
+        st.session_state["view"] = st.radio(
+            "View mode",
+            ["Technical", "Non-Technical"],
+            index=0 if st.session_state["view"] == "Technical" else 1,
+            horizontal=True,
+        )
+    with refresh_column:
+        refresh = st.slider("Refresh interval (s)", 1, 10, 2)
+    with limit_column:
+        max_alerts = st.slider("Max alerts shown", 10, 200, 50)
     render_alert_exports()
     st.markdown("---")
 
@@ -1150,7 +1149,7 @@ def main():
                 else "error" if active_capture.error else "stopped"
             )
             publish_capture_status(
-                ROOT / "logs" / "capture_status.json",
+                capture_status_path(ROOT / "logs" / "capture_status.json"),
                 {
                     "capture_status": capture_status,
                     "capture_error": active_capture.error,
@@ -1164,7 +1163,7 @@ def main():
             )
         else:
             publish_capture_status(
-                ROOT / "logs" / "capture_status.json",
+                capture_status_path(ROOT / "logs" / "capture_status.json"),
                 {
                     "capture_status": (
                         "error" if live_config_errors else "stopped"

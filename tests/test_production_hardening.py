@@ -295,8 +295,16 @@ def test_capture_status_is_available_for_health_checks(tmp_path):
         "capture_metrics": {"packets_captured": 10},
     }
     publish_capture_status(status_path, status)
-
     assert read_capture_status(status_path) == status
+
+
+def test_capture_status_path_can_be_shared_between_containers(tmp_path, monkeypatch):
+    from dashboard.production import capture_status_path
+
+    default_path = tmp_path / "logs" / "capture_status.json"
+    shared_path = tmp_path / "shared" / "capture_status.json"
+    monkeypatch.setenv("XAI_IDS_CAPTURE_STATUS_PATH", str(shared_path))
+    assert capture_status_path(default_path) == shared_path
 
 
 def test_artifact_integrity_verifies_hashes_and_refuses_missing_or_changed_files(tmp_path):
@@ -324,3 +332,11 @@ def test_artifact_integrity_verifies_hashes_and_refuses_missing_or_changed_files
     (models / REQUIRED_ARTIFACTS[0]).unlink()
     with pytest.raises(RuntimeError, match="required artifact is missing"):
         verify_artifacts(manifest, models)
+
+
+def test_dashboard_renders_one_live_fragment_and_one_global_importance_call():
+    import re
+
+    source = (ROOT / "dashboard" / "app.py").read_text()
+    assert len(re.findall(r"^\s*dashboard_fragment\(\)$", source, re.MULTILINE)) == 1
+    assert source.count("render_global_shap()") == 2  # definition and one body call

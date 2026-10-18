@@ -8,6 +8,11 @@ from typing import Iterable
 from config import LABEL_MAP
 from data.ood import FeatureOODGuard, load_ood_guard
 
+IOT_SERVICE_PORTS = {
+    23, 2323, 7547, 5555, 48101, 1883, 8883, 5683, 5684,
+    502, 4840, 47808,
+}
+
 
 def parse_networks(values: str | Iterable[str] | None) -> tuple:
     """Parse comma-separated IPs/CIDRs, ignoring blank entries."""
@@ -111,9 +116,9 @@ def is_impossible_network_label(
         "Uploading_Attack",
         "DictionaryBruteForce",
     }
-    if label_name in web_attack_names:
+    if is_ip_flow and label_name in web_attack_names:
         ports = {dst_port, src_port}
-        if protocol != 6 or not ports.intersection({80, 443, 22, 21, 8080, 8443, 2222}):
+        if protocol != 6 or not ports.intersection({80, 443, 22, 2222, 8080, 8443}):
             return True
 
     ddos_like = {
@@ -134,10 +139,17 @@ def is_impossible_network_label(
         "DoS-TCP_Flood",
         "DoS-UDP_Flood",
     }
-    if label_name in ddos_like and packet_rate is not None and packet_rate < 10.0:
+    if (
+        is_ip_flow
+        and label_name in ddos_like
+        and (packet_rate is None or packet_rate < 10.0)
+    ):
         return True
 
-    if label_name.startswith("Mirai-") and not is_ip_flow:
+    if label_name.startswith("Mirai-") and is_ip_flow and (
+        protocol not in {6, 17}
+        or not {src_port, dst_port}.intersection(IOT_SERVICE_PORTS)
+    ):
         return True
 
     return False

@@ -50,8 +50,8 @@ if [[ -z "$monitor_ip" ]] && command -v ip >/dev/null 2>&1; then
 fi
 monitor_ip="${monitor_ip:-<unknown>}"
 demo_hosts="${XAI_IDS_DEMO_HOSTS:-<none>}"
-demo_hosts_only="${XAI_IDS_DEMO_HOSTS_ONLY:-false}"
-drop_public="${XAI_IDS_DROP_PUBLIC:-false}"
+demo_hosts_only="${XAI_IDS_DEMO_HOSTS_ONLY:-true}"
+drop_public="${XAI_IDS_DROP_PUBLIC:-true}"
 ood_threshold="${XAI_IDS_OOD_THRESHOLD:-0.10}"
 scan_hosts="${XAI_IDS_SCAN_DISTINCT_HOSTS:-5}"
 scan_ports="${XAI_IDS_SCAN_DISTINCT_PORTS:-10}"
@@ -79,6 +79,27 @@ else
     ui_ready=false
 fi
 
+baseline_report="${XAI_IDS_BENIGN_CALIBRATION_REPORT:-}"
+baseline_ready=false
+if [[ -z "$baseline_report" ]]; then
+    printf '  benign baseline: NOT PROVIDED (set XAI_IDS_BENIGN_CALIBRATION_REPORT)\n'
+elif [[ ! -f "$baseline_report" ]]; then
+    printf '  benign baseline: report not found\n'
+else
+    set +e
+    "$ROOT_DIR/venv/bin/python" -c \
+        'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); raise SystemExit(0 if d.get("demo_ready") is True and d.get("guarded_attack_alerts") == 0 else 1)' \
+        "$baseline_report"
+    baseline_status=$?
+    set -e
+    if [[ "$baseline_status" -eq 0 ]]; then
+        baseline_ready=true
+        printf '  benign baseline: passed (no guarded attack classes)\n'
+    else
+        printf '  benign baseline: FAILED (attack class fired or report is incomplete)\n'
+    fi
+fi
+
 set +e
 preflight_output="$(bash "$ROOT_DIR/scripts/check_live_capture.sh" 2>&1)"
 preflight_status=$?
@@ -89,23 +110,20 @@ printf '%s\n' "$preflight_output" \
 verdict=""
 if [[ "$ui_ready" != true ]]; then
     verdict='DEMO NOT READY: sidebar defaults or withheld-flows counter are not confirmed'
+elif [[ "$baseline_ready" != true ]]; then
+    verdict='DEMO NOT READY: benign baseline is missing or failed'
 elif [[ "$preflight_status" -eq 0 ]]; then
     verdict='DEMO READY'
 else
     error_lines="$(printf '%s\n' "$preflight_output" | grep '^ERROR:' || true)"
     other_errors="$(printf '%s\n' "$error_lines" | grep -Ev \
         '^ERROR: .*does not have cap_net_raw\.$|^ERROR: live capture preflight cannot sniff without cap_net_raw\.$' || true)"
-    if printf '%s\n' "$preflight_output" | grep -Fq 'does not have cap_net_raw.' \
-        && [[ -z "$other_errors" ]]; then
-        python_path="$ROOT_DIR/venv/bin/python"
-        printf 'sudo setcap cap_net_raw,cap_net_admin=eip "%s"\n' "$python_path"
-        printf 'Cleanup reminder: scripts/revoke_capture.sh\n'
-        verdict='DEMO NOT READY: venv interpreter is missing cap_net_raw'
+    if [[ -z "$other_errors" ]] \
+        && printf '%s\n' "$preflight_output" | grep -Fq 'does not have cap_net_raw.'; then
+        verdict='DEMO NOT READY: configure the provided non-root systemd unit or Docker NET_RAW-only option for live capture'
     else
         reason="$(printf '%s\n' "$other_errors" | sed -n '1s/^ERROR: //p')"
-        if [[ -z "$reason" ]]; then
-            reason='preflight failed; see the output above'
-        fi
+        [[ -n "$reason" ]] || reason='preflight failed; see the output above'
         verdict="DEMO NOT READY: $reason"
     fi
 fi

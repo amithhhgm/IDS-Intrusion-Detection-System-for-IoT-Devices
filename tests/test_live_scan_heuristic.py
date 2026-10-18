@@ -183,6 +183,41 @@ def test_arp_request_replies_and_gratuitous_arp_are_ignored():
     assert _arp_who_has_request(gratuitous) is None
 
 
+def test_arp_sweep_uses_lan_allowlist_and_ignores_demo_host_only(monkeypatch):
+    import ipaddress
+    from scapy.all import ARP, Ether
+
+    import dashboard.live_capture as capture_module
+
+    capture = LivePacketCapture(interface="lo")
+    capture.arp_allowlist = (ipaddress.ip_network("192.168.1.0/24"),)
+    capture.arp_demo_only = True
+    capture.arp_demo_hosts = (ipaddress.ip_network("192.168.1.37/32"),)
+    monkeypatch.setattr(
+        capture_module,
+        "packet_to_record",
+        lambda _packet: pytest.fail("ARP must not be handled as an IP flow"),
+    )
+    for index in range(6):
+        packet = (
+            Ether(src="00:11:22:33:44:55")
+            / ARP(
+                op=1,
+                hwsrc="00:11:22:33:44:55",
+                psrc="192.168.1.8",
+                pdst=f"192.168.1.{20 + index}",
+            )
+        )
+        capture._on_packet(packet)
+
+    alerts = capture.poll_rule_alerts()
+    assert len(alerts) == 1
+    assert alerts[0]["alert_type"] == (
+        "Possible host discovery (rule-based, ARP sweep)"
+    )
+    assert capture.metrics["arp_packets_seen"] == 6
+
+
 def test_empty_alert_state_messages_and_hidden_withheld_count():
     from dashboard.app import make_empty_alert_message, get_visible_alerts
 

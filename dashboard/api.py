@@ -27,7 +27,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from config import LABEL_MAP, LOG_DIR, MODEL_DIR
 from dashboard.artifact_integrity import verify_artifacts
-from dashboard.production import configure_json_logging, read_capture_status
+from dashboard.production import (
+    capture_status_path,
+    configure_json_logging,
+    read_capture_status,
+)
 from data.schema import FEATURE_NAMES
 from data.preprocessing import load_scaler, scale
 from models.lightgbm_model import LightGBMDetector
@@ -48,7 +52,7 @@ MAX_REQUEST_BYTES = int(os.getenv("XAI_IDS_MAX_REQUEST_BYTES", "16384"))
 _rate_limit_lock = threading.Lock()
 MAX_RATE_LIMIT_CLIENTS = 4096
 _rate_limit_history: OrderedDict[str, deque[float]] = OrderedDict()
-CAPTURE_STATUS_PATH = LOG_DIR / "capture_status.json"
+CAPTURE_STATUS_PATH = capture_status_path(LOG_DIR / "capture_status.json")
 
 app = FastAPI(
     title="XAI-IDS Inference API",

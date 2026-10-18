@@ -91,6 +91,45 @@ def test_arp_spoof_label_is_impossible_for_ip_flow():
     assert not is_impossible_network_label(23, is_ip_flow=True)
 
 
+def test_web_attack_without_tcp_web_or_ssh_service_is_impossible():
+    assert is_impossible_network_label(
+        29, is_ip_flow=True, protocol=17, src_port=40000, dst_port=53
+    )
+    assert is_impossible_network_label(
+        26, is_ip_flow=True, protocol=6, src_port=40000, dst_port=9000
+    )
+    assert is_impossible_network_label(
+        29, is_ip_flow=True, protocol=6, src_port=40000, dst_port=21
+    )
+    assert not is_impossible_network_label(
+        29, is_ip_flow=True, protocol=6, src_port=40000, dst_port=22
+    )
+
+
+def test_dos_family_requires_live_packet_rate_floor():
+    assert is_impossible_network_label(
+        10, is_ip_flow=True, protocol=17, packet_rate=9.99
+    )
+    assert is_impossible_network_label(
+        10, is_ip_flow=True, protocol=17, packet_rate=None
+    )
+    assert not is_impossible_network_label(
+        10, is_ip_flow=True, protocol=17, packet_rate=10.0
+    )
+
+
+def test_mirai_class_requires_an_iot_service_port_on_live_flow():
+    assert is_impossible_network_label(
+        19, is_ip_flow=True, protocol=6, src_port=40000, dst_port=443
+    )
+    assert not is_impossible_network_label(
+        19, is_ip_flow=True, protocol=6, src_port=40000, dst_port=23
+    )
+    assert not is_impossible_network_label(
+        19, is_ip_flow=False, protocol=None
+    )
+
+
 def test_live_ood_alert_skips_classifier_and_block_recommendation():
     from dashboard.app import enrich_alert
 
