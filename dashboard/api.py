@@ -25,7 +25,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from config import LABEL_MAP, MODEL_DIR
+from config import LABEL_MAP, LOG_DIR, MODEL_DIR
+from dashboard.production import configure_json_logging
 from data.schema import FEATURE_NAMES
 from data.preprocessing import load_scaler, scale
 from models.lightgbm_model import LightGBMDetector
@@ -33,8 +34,11 @@ from xai.shap_explainer import TreeSHAPExplainer
 from xai.lime_explainer import LIMEExplainer
 from xai.llm_explainer import LLMExplainer
 
-logging.basicConfig(level=os.getenv("XAI_IDS_LOG_LEVEL", "INFO"))
-logger = logging.getLogger("api")
+logger = configure_json_logging(
+    LOG_DIR,
+    logger_name="api",
+    level=os.getenv("XAI_IDS_LOG_LEVEL", "INFO"),
+)
 
 API_KEY_ENV = "XAI_IDS_API_KEY"
 RATE_LIMIT_REQUESTS = int(os.getenv("XAI_IDS_RATE_LIMIT_REQUESTS", "30"))

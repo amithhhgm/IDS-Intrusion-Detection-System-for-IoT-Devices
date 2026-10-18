@@ -69,3 +69,93 @@ def test_invalid_numeric_environment_setting_is_reported_without_import_crash(mo
     finally:
         monkeypatch.delenv("XAI_IDS_SCAN_DISTINCT_HOSTS")
         importlib.reload(config)
+
+
+def test_sqlite_alert_retention_and_json_csv_exports(tmp_path):
+    import csv
+    import io
+    import json
+
+    from dashboard.production import export_alerts, load_alerts, persist_alert
+
+    database = tmp_path / "alerts.sqlite"
+    for number in range(4):
+        persist_alert(
+            {
+                "alert_id": f"fake-{number}",
+                "timestamp": f"12:00:0{number}",
+                "source_ip": "192.0.2.10",
+                "dest_ip": "192.0.2.20",
+                "label": 1,
+                "class_name": "FakeAttack",
+                "confidence": 0.9,
+                "raw_features": [number],
+            },
+            database,
+            retention_limit=2,
+        )
+
+    stored = load_alerts(database)
+    assert {alert["alert_id"] for alert in stored} == {"fake-2", "fake-3"}
+    assert all("raw_features" not in alert for alert in stored)
+    assert json.loads(export_alerts(database, "json")) == stored
+    csv_rows = list(csv.DictReader(io.StringIO(export_alerts(database, "csv"))))
+    assert {row["alert_id"] for row in csv_rows} == {"fake-2", "fake-3"}
+
+
+def test_withheld_audit_rotates_and_excludes_payloads(tmp_path):
+    import json
+
+    from dashboard.production import append_withheld_audit
+
+    path = tmp_path / "withheld.jsonl"
+    audit_alert = {
+        "source_ip": "192.0.2.10",
+        "dest_ip": "192.0.2.20",
+        "class_name": "FakeAttack",
+        "confidence": 0.4,
+        "ood_score": 0.3,
+        "needs_review_reason": "fake reason",
+        "payload": "must not appear",
+        "features": [1, 2, 3],
+    }
+    append_withheld_audit(audit_alert, path, max_bytes=220, backups=1)
+    append_withheld_audit(audit_alert, path, max_bytes=220, backups=1)
+
+    rotated_lines = path.with_name("withheld.jsonl.1").read_text().splitlines()
+    active_lines = path.read_text().splitlines()
+    record = json.loads(active_lines[-1])
+    assert len(active_lines) == 1
+    assert len(rotated_lines) == 1
+    assert {
+        "timestamp", "source_ip", "dest_ip", "predicted_class",
+        "confidence", "ood_score", "reason",
+    } == set(record)
+    assert "payload" not in path.read_text()
+    assert path.stat().st_size <= 220
+    assert path.with_name("withheld.jsonl.1").stat().st_size <= 220
+
+
+def test_json_logging_is_structured_rotating_and_redacts_secrets(tmp_path):
+    import json
+    import logging
+
+    from dashboard.production import configure_json_logging
+
+    name = "test-json-hardening"
+    logger = configure_json_logging(
+        tmp_path, logger_name=name, max_bytes=220, backup_count=1
+    )
+    logger.warning("credential password=not-a-real-password")
+    logger.info(
+        "alert created",
+        extra={"event": "alert_recorded", "alert_id": "fake-alert-id"},
+    )
+    for handler in logger.handlers:
+        handler.flush()
+
+    records = [json.loads(line) for line in (tmp_path / f"{name}.jsonl").read_text().splitlines()]
+    assert all({"timestamp", "level", "logger", "message"} <= record.keys() for record in records)
+    assert "not-a-real-password" not in (tmp_path / f"{name}.jsonl").read_text()
+    assert any(record.get("alert_id") == "fake-alert-id" for record in records)
+    assert (tmp_path / f"{name}.jsonl.1").exists()

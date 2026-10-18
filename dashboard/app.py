@@ -47,6 +47,13 @@ from dashboard.traffic_safety import (
     flow_is_allowed, is_impossible_network_label, load_ood_guard,
     parse_demo_hosts, parse_networks,
 )
+from dashboard.production import (
+    append_withheld_audit,
+    configure_json_logging,
+    export_alerts,
+    make_alert_id,
+    persist_alert,
+)
 logger = logging.getLogger("dashboard")
 LOW_CONFIDENCE_THRESHOLD = float(os.getenv("XAI_IDS_CONFIDENCE_THRESHOLD", "0.70"))
 WITHHELD_FLOWS_METRIC_LABEL = (
@@ -101,27 +108,7 @@ def append_withheld_alert_log(alert: dict) -> None:
     """Persist withheld-flow metadata to a capped JSONL audit log without payloads."""
     if not alert:
         return
-    log_dir = ROOT / "logs"
-    log_dir.mkdir(exist_ok=True)
-    log_path = log_dir / "withheld_flows.jsonl"
-    if log_path.exists() and log_path.stat().st_size > 1_048_576:
-        rotated = log_path.with_suffix(".1.jsonl")
-        if rotated.exists():
-            rotated.unlink()
-        log_path.replace(rotated)
-    payload = {
-        "timestamp": datetime.utcnow().isoformat(timespec="seconds") + "Z",
-        "source_ip": alert.get("source_ip"),
-        "dest_ip": alert.get("dest_ip"),
-        "predicted_class": alert.get("class_name"),
-        "confidence": alert.get("confidence"),
-        "ood_score": alert.get("ood_score"),
-        "reason": alert.get("needs_review_reason") or (
-            "low confidence" if alert.get("label", 0) > 0 and alert.get("confidence", 0.0) < LOW_CONFIDENCE_THRESHOLD else "withheld by policy"
-        ),
-    }
-    with log_path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(payload, sort_keys=True) + "\n")
+    append_withheld_audit(alert, ROOT / "logs" / "withheld_flows.jsonl")
 
 
 def dedupe_ml_alert(alert: dict, recent: dict[tuple[str, int], float]) -> bool:
@@ -523,6 +510,23 @@ def render_header():
         st.metric("Alerts Today", st.session_state["n_detected"])
 
 
+def render_alert_exports() -> None:
+    database = ROOT / "logs" / "alerts.sqlite"
+    with st.container(horizontal=True):
+        st.download_button(
+            "Export alerts as JSON",
+            data=export_alerts(database, "json"),
+            file_name="xai_ids_alerts.json",
+            mime="application/json",
+        )
+        st.download_button(
+            "Export alerts as CSV",
+            data=export_alerts(database, "csv"),
+            file_name="xai_ids_alerts.csv",
+            mime="text/csv",
+        )
+
+
 def render_alert_stream(alerts: list, view: str):
     st.markdown("### 🔴 Live Alert Stream")
     visible_alerts = get_visible_alerts(alerts)
@@ -839,6 +843,7 @@ def enrich_alert(
 
 # ── Main app ─────────────────────────────────────────────────────
 def main():
+    configure_json_logging(ROOT / "logs")
     inject_css()
     init_state()
     if not require_dashboard_login():
@@ -850,6 +855,7 @@ def main():
         source_ip_windows, source_window_packets, source_window_seconds,
     ) = render_sidebar()
     render_header()
+    render_alert_exports()
     st.markdown("---")
 
     @st.fragment(run_every=refresh)
@@ -1019,17 +1025,21 @@ def main():
         for alert in new_alerts:
             if dedupe_ml_alert(alert, recent_ml_alerts):
                 continue
+            alert.setdefault("alert_id", make_alert_id())
             st.session_state["alerts"].append(alert)
             st.session_state["n_processed"] += 1
             if should_hide_noisy_alert(alert):
                 st.session_state["n_withheld"] += 1
+                append_withheld_alert_log(alert)
             if alert.get("ood"):
                 st.session_state["n_ood"] += 1
             if alert["label"] > 0 and not alert.get("needs_review"):
                 st.session_state["n_detected"] += 1
-        for alert in new_alerts:
-            if should_hide_noisy_alert(alert):
-                append_withheld_alert_log(alert)
+            persist_alert(alert, ROOT / "logs" / "alerts.sqlite")
+            logger.info(
+                "alert recorded",
+                extra={"event": "alert_recorded", "alert_id": alert["alert_id"]},
+            )
         if len(st.session_state["alerts"]) > max_alerts:
             st.session_state["alerts"] = st.session_state["alerts"][-max_alerts:]
         if st.session_state.get("live_capture") is not None:
