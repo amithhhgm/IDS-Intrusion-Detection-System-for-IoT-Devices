@@ -1,0 +1,487 @@
+# Explainable IoT Intrusion Detection
+
+This project trains a multiclass LightGBM detector on the real CICIoT2023 folder taxonomy and explains predictions with TreeSHAP and LIME. The existing CNN-LSTM, federated, dashboard, API, drift, and ONNX modules remain available as optional components.
+
+The repository is configured for three datasets with distinct roles:
+
+- **CICIoT2023**: primary training dataset, present under `raw_data/ciciot2023/`.
+- **NSL-KDD**: optional cross-dataset/test dataset, present under `raw_data/nsl_kdd/`.
+- **ToN-IoT**: optional cross-dataset/test dataset, now present under `raw_data/ton_iot/`.
+
+The core pipeline trains one selected dataset per run. It does not merge the three datasets because their native label taxonomies differ.
+
+## Architecture
+
+1. `data/loader.py` walks `raw_data/ciciot2023/CSV/<class>/*.csv`, assigns labels from the existing folder map, skips unknown folders with a warning, and enforces a configurable per-file row cap.
+2. `data/validation.py` records schema, missing, NaN, infinity, duplicate, constant-feature, numeric-summary, and class-distribution information.
+3. The data is stratified into train, validation, and test splits before fitting a numeric coercion, infinity replacement, median imputer, or scaler.
+4. LightGBM trains with multiclass class weighting and early stopping.
+5. Evaluation writes accuracy, macro/weighted F1, per-class metrics, ROC-AUC when defined, a confusion matrix, and a text report.
+6. Bounded SHAP and LIME explanations are generated from held-out samples.
+
+## Setup
+
+```bash
+python -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+```
+
+### Git and VS Code change-count warning
+
+VS Code's “too many active changes” warning appears when Git sees large local
+datasets, environments, model artifacts, caches, and generated outputs as
+untracked files. The repository `.gitignore` excludes those local/generated
+files while keeping source, tests, small project configuration, and
+`.env.example` eligible for version control. Dataset CSV/Parquet files are
+ignored except under `tests/fixtures/`; `raw_data/`, runtime `.env` files, logs,
+results/reports, caches, and trained model artifacts are not committed.
+
+With those ignore rules in place, no `git.untrackedChanges` or `git.statusLimit`
+VS Code setting change should be needed; those settings only hide symptoms and
+do not prevent large local artifacts from being considered by Git.
+The repository-local `.git/hooks/pre-commit` also blocks `.env` files, packet
+captures, staged files larger than 5 MiB, and password-hash patterns. Git does
+not version hooks, so reinstall this hook locally if the repository is cloned
+or reinitialized.
+
+Place the official dataset at `raw_data/ciciot2023/CSV/`, with one folder per attack class. The loader uses the real 34-class mapping in `data/schema.py`; it does not invent or rename labels.
+
+## Commands
+
+Run a fast development pipeline:
+
+```bash
+./venv/bin/python train.py --max-rows-per-file 100 --shap-sample-size 100
+```
+
+Run with the configured 5,000-row-per-file cap:
+
+```bash
+./venv/bin/python train.py
+```
+
+Train another available dataset explicitly:
+
+```bash
+./venv/bin/python train.py --dataset nsl_kdd --skip-xai
+./venv/bin/python train.py --dataset ton_iot  # requires raw_data/ton_iot first
+```
+
+Read every row per CSV when sufficient RAM is available:
+
+```bash
+./venv/bin/python train.py --full
+```
+
+Optional flags include `--smote`, `--skip-xai`, and `--max-rows-per-file N`. SMOTE-ENN is applied only to the training split; LightGBM's configured class weighting is the default imbalance strategy.
+
+Predict and explain one real CSV row or a JSON feature vector:
+
+```bash
+./venv/bin/python predict.py --sample raw_data/ciciot2023/CSV/Benign_Final/BenignTraffic.pcap.csv
+```
+
+Regenerate bounded SHAP/LIME reports from the saved full-data model:
+
+```bash
+./venv/bin/python explain.py --max-rows-per-file 5000 --shap-sample-size 1000
+```
+
+The interpretation summary is in `reports/xai_interpretation.md`.
+
+The separate Random Forest test for the combined ToN-IoT network and Motion/Light files is documented in `reports/random_forest_ton_iot_interpretation.md` and runs with:
+
+```bash
+./venv/bin/python random_forest.py --shap-sample-size 500 --lime-samples 200
+```
+
+Run the true 10-class network-flow attack benchmark using the `type` target:
+
+```bash
+./venv/bin/python random_forest.py --target type --network-only --shap-sample-size 500 --lime-samples 200
+```
+
+Demonstrate one saved Random Forest prediction with SHAP/LIME:
+
+```bash
+./venv/bin/python predict_random_forest.py --target type --sample-index 0 --explain
+```
+
+Diagnose the most common directed class confusions:
+
+```bash
+./venv/bin/python diagnose.py --max-rows-per-file 5000
+```
+
+Export and benchmark the LightGBM edge model:
+
+```bash
+./venv/bin/python experiments/onnx_edge.py
+```
+
+See `reports/onnx_edge_feasibility.md` for parity, size, latency, and Raspberry Pi/Jetson limitations.
+
+Run binary cross-dataset transfer evaluation:
+
+```bash
+./venv/bin/python experiments/cross_dataset_transfer.py
+```
+
+Results and interpretation are in `results/cross_dataset_transfer.json` and `reports/cross_dataset_transfer.md`.
+
+Run evaluation against saved artifacts:
+
+```bash
+./venv/bin/python evaluate.py --dataset ciciot2023
+```
+
+Run tests:
+
+```bash
+./venv/bin/pytest -q tests/
+```
+
+### Federated DP-SGD status
+
+The federated DP-SGD path uses Opacus with `secure_mode=True` by default. Opacus
+1.6.0 requires the native `torchcsprng` extension for secure mode; it has no
+Python `secrets` or CPU-only fallback. The available `torchcsprng` binaries target
+older PyTorch releases (the documented CPU wheel is paired with PyTorch 1.8.0
+and Python 3.7-3.9), while this project uses PyTorch 2.13 in Python 3.11.
+
+Secure RNG is therefore currently blocked by environment dependency constraints.
+The `--disable-dp-secure-mode` option is available only for tagged experiments and
+must not be used for production privacy claims. Resolve the `torchcsprng` and
+PyTorch compatibility constraint before deploying DP training with real privacy
+guarantees; current DP results should be treated as experimental only.
+
+After secure RNG is available, the recommended starting configuration is the
+alpha=0.1 partition with `--dp-target-epsilon 1.5` for 10 rounds. In the current
+insecure experiment, this composed to epsilon 4.34 and achieved 24.25% macro F1
+with `max_grad_norm=5.0`; these figures must be revalidated with secure mode.
+
+### Run the dashboard
+
+From a visible VS Code terminal at the repository root, run:
+
+```bash
+./scripts/run_dashboard.sh
+```
+
+If the hash is not configured, the launcher prompts silently for the dashboard
+password only when stdin is a terminal. It computes the SHA-256 hex digest in
+memory and does not save the password or digest. Non-interactive launches fail
+immediately unless the hash is configured in the environment or `.env`.
+
+To configure a persistent hash, generate one in your own terminal (the password
+is not echoed):
+
+```bash
+python3 -c 'import getpass,hashlib; print(hashlib.sha256(getpass.getpass("Dashboard password: ").encode()).hexdigest())'
+```
+
+Put the resulting 64-character hex digest in the gitignored `.env` file, not
+`.env.example`:
+
+```dotenv
+XAI_IDS_DASHBOARD_PASSWORD_HASH=<sha256-hex-digest>
+```
+
+If the password is unknown, reset it from a visible interactive terminal:
+
+```bash
+./scripts/run_dashboard.sh --reset-password
+```
+
+Enter the new password twice. The launcher stores only its SHA-256 hex digest
+in `.env`, preserves other lines, sets the file mode to `600`, and then starts
+the dashboard. It aborts without changing `.env` when input is non-interactive,
+empty, or mismatched. If `XAI_IDS_DASHBOARD_PASSWORD_HASH` is already exported,
+the launcher warns because that environment value overrides `.env`; run
+`unset XAI_IDS_DASHBOARD_PASSWORD_HASH` in that shell before future launches.
+
+For live capture on `wlp8s0`, `./scripts/run_dashboard.sh --setcap` prints the
+one-time packet-capture capability command and then starts the dashboard. The
+launcher does not run `sudo` or change capabilities; review and run the printed
+command yourself, then restart the dashboard. The API is started separately:
+
+```bash
+./venv/bin/uvicorn dashboard.api:app --host 0.0.0.0 --port 8000
+```
+
+### Live capture safety
+
+Live capture applies address filters before assembling flows. Multicast,
+link-local, and limited-broadcast endpoints are always discarded. Configure
+directed-broadcast networks explicitly because their address depends on the
+local subnet mask. Comma-separated allow/deny settings accept individual IPs
+or CIDRs; an allowlist keeps a flow when either endpoint matches, while a
+denylist drops it when either endpoint matches.
+
+| Environment setting | Default | Purpose |
+| --- | --- | --- |
+| `XAI_IDS_CAPTURE_BPF` | empty | Optional Scapy/libpcap BPF expression. |
+| `XAI_IDS_CAPTURE_ALLOWLIST` | empty | Only keep flows matching an endpoint. |
+| `XAI_IDS_CAPTURE_DENYLIST` | empty | Drop flows matching either endpoint. |
+| `XAI_IDS_CAPTURE_BROADCAST_CIDRS` | `255.255.255.255/32` | Broadcast IPs/networks to drop, including directed broadcasts. |
+| `XAI_IDS_DROP_PUBLIC` | `false` | Also drop flows with public endpoints. |
+| `XAI_IDS_SOURCE_IP_WINDOWS` | `false` | Aggregate live packets by source IP instead of five-tuple. |
+| `XAI_IDS_SOURCE_WINDOW_PACKETS` | `10` | Maximum packets in a source-IP feature window. |
+| `XAI_IDS_SOURCE_WINDOW_SECONDS` | `2.0` | Maximum elapsed seconds in a source-IP feature window. |
+| `XAI_IDS_SCAN_DISTINCT_HOSTS` | `5` | Rule heuristic host-discovery threshold per source. |
+| `XAI_IDS_SCAN_DISTINCT_PORTS` | `10` | Rule heuristic port threshold on one destination host. |
+| `XAI_IDS_SCAN_WINDOW_SECONDS` | `2.0` | Sliding window for live scan heuristic counters. |
+| `XAI_IDS_ATTACKER_IPS` | empty | Optional attacker laptop IP address(es), each a single IP. |
+| `XAI_IDS_DEMO_HOSTS` | monitor IP | Individual IP addresses allowed by the sidebar's “Demo hosts only” filter; do not use CIDRs here. |
+| `XAI_IDS_OOD_THRESHOLD` | `0.10` | Fraction of features outside training p01-p99 that withholds classification. |
+
+The demo-host filter admits any flow whose source **or** destination IP matches
+one of the individual addresses in `XAI_IDS_DEMO_HOSTS`. With only the monitor
+IP listed, the stream therefore includes all traffic to or from the monitor,
+not just traffic from a known attacker. Attacker IPs are optional; when set,
+add each exact address to `XAI_IDS_DEMO_HOSTS` too. The separate
+`XAI_IDS_CAPTURE_ALLOWLIST` can remain broader, but `XAI_IDS_DEMO_HOSTS` does
+not accept CIDRs. **Drop public endpoints** keeps internet-address flows out;
+it does not narrow traffic between local hosts. A monitor-origin sweep passes
+because the monitor is the source endpoint of each outgoing probe.
+
+`XAI_IDS_SKIP_CAPABILITY_CHECK=true` is a testing-only override for automated
+tests that cannot exercise packet-capture capabilities. Do not put it in
+`.env` or `.env.example`; the real preflight must run without it.
+
+The VS Code `python.terminal.useEnvFile` setting is not needed for this project
+and should stay off. `scripts/run_dashboard.sh` reads the gitignored `.env`
+itself; enabling terminal injection would expose the dashboard password hash
+in every integrated terminal.
+
+Source-IP windowing is optional in the live-mode sidebar and defaults off. A
+window closes at the configured packet count or elapsed-time limit, whichever
+comes first. It uses the same packet feature extractor as five-tuple mode; it
+does not make those features equivalent to CICIoT aggregates or bypass the OOD
+guard.
+
+Live capture separately emits **Rule | Live** review alerts when a source
+contacts at least five distinct destination IPs or ten distinct TCP/UDP ports
+on one destination host within the configured sliding window. These are
+heuristics, not a trained detector. Explanations include source, counts, window,
+and protocol mix; they do not recommend blocking. The existing address and
+demo-host filters are applied before these counters.
+
+The live stream shows only model attack predictions at or above the existing
+70% confidence threshold that pass the live semantic checks, plus **Rule | Live**
+heuristic alerts. Normal predictions are not alerts. Low-confidence, OOD/Unknown,
+impossible-label, and review-only flows are withheld; the sidebar's read-only
+**N flows withheld (out-of-distribution or low confidence)** counter reports
+withheld findings. Repeated model alerts are deduplicated for 30 seconds per
+source IP and predicted class; rule-based alerts remain separate. Demo mode and
+Live capture mode are mutually exclusive, and Demo mode displays a
+**DEMO DATA, NOT REAL TRAFFIC** warning.
+
+The live OOD reference is fitted from the unresampled training split and saved
+as `saved_models/live_ood_reference.pkl`. It is separate from the classifier
+and scaler. If the reference is unavailable, live flows fail closed as
+“Unknown / Out-of-distribution.” The existing 70% confidence review threshold
+is unchanged. The API inference behavior and its security controls are also
+unchanged.
+
+On Wi‑Fi, a local host-discovery sweep is usually visible only when the probe
+is directed at the monitor or when the attacker uses ARP requests on the LAN.
+ARP is a link-layer protocol and is not an IP flow, so the normal IP-flow
+heuristic ignores it. The new ARP-sweep rule treats ARP `who-has` requests as a
+separate live rule: it counts distinct target IPs per sender (MAC + IP) over
+the same sliding window and raises a review alert when the threshold is reached.
+This is intentionally separate from the ML/OOD path and does not change the
+trained model, OOD guard, confidence threshold, or auth logic.
+
+Capture a presumed-benign sample and report raw model false positives plus the
+guarded outcomes (no automatic retraining):
+
+```bash
+sudo ./venv/bin/python calibrate_benign.py --minutes 5 --interface wlp8s0 \
+	--bpf-filter 'host 172.20.10.4 and not multicast and not broadcast'
+```
+
+Use `--include-features` to include raw vectors in the JSON report. Verify the
+capture window is actually benign before interpreting its false-positive rate.
+Adding vetted laptop samples as an extra benign class is a separate, manual
+training decision; calibration never changes the model.
+
+#### Live demo checklist
+
+1. Close background apps that create unrelated network traffic.
+2. Set a BPF filter for the intended demo host and exclude multicast/broadcast.
+3. Run `./scripts/demo_ready.sh` for the read-only readiness check. Set
+	`XAI_IDS_DEMO_HOSTS` to the monitor IP. Optionally set
+   `XAI_IDS_ATTACKER_IPS` and add those exact IPs to `XAI_IDS_DEMO_HOSTS`.
+   Keep any subnet in `XAI_IDS_CAPTURE_ALLOWLIST`, not in the demo-host list.
+
+#### Live demo rehearsal
+
+1. ARP sweep from the attacker laptop across the LAN:
+
+```bash
+sudo nmap -sn -PR 192.168.1.0/24
+```
+
+Expected result: a live alert with **Rule | Live** and the text **Possible host discovery (rule-based, ARP sweep)** in the explanation, showing the sender IP/MAC and the number of distinct target IPs within the 2-second window.
+
+2. Port scan from the attacker laptop to the monitor laptop:
+
+```bash
+sudo nmap -sS -T4 -p 1-100 192.168.1.37
+```
+
+Expected result: a live alert with **Rule | Live** and the text **Possible port scan (rule-based)** in the explanation, showing the host and port counts.
+
+3. Host discovery from the monitor laptop itself (unicast probes to other hosts):
+
+```bash
+sudo nmap -sn --disable-arp-ping -PE -PS80,443 -T4 172.20.10.0/28
+```
+
+Expected result: a live alert with **Rule | Live** and the text **Possible host discovery (rule-based)** in the explanation, showing the number of hosts contacted within the 2-second sliding window.
+
+3. Troubleshooting:
+
+- Confirm the interface name is correct (`wlp8s0` when present).
+- Run the one-time capability fix if needed:
+
+```bash
+sudo setcap cap_net_raw,cap_net_admin=eip "$(readlink -f ./venv/bin/python)"
+```
+
+- Restart the dashboard after the capability fix.
+- Confirm the scanner and target are on the same subnet or the allowlist includes the target subnet.
+- If the rule does not fire, check that the BPF filter and allowlist still admit the scan traffic. On Wi‑Fi, unicast probes to other hosts are usually invisible to the monitor; only traffic addressed to the monitor or broadcast/ARP traffic is seen. The ARP-sweep rule is intentionally applied to ARP `who-has` requests even when the monitor is not the target, while the demo-host filter is intentionally not applied to those ARP probes.
+- Do not treat the rule alert as a trained-model detection; the rule is heuristic-only and the model/OOD guard remain untouched.
+
+#### Two-laptop hotspot demo
+
+On a phone hotspot in normal Wi-Fi client mode, the monitoring laptop may see
+unicast packets addressed to itself but not probes sent between other clients.
+For a port-scan rule alert, run the scan from the attacker laptop against the
+monitoring laptop (replace the target if its hotspot IP differs):
+
+```bash
+sudo nmap -sS -T4 -p 1-100 172.20.10.2
+```
+
+For host discovery across the subnet, run the probes on the monitoring laptop
+so its outbound packets are visible to its own capture:
+
+```bash
+sudo nmap -sn --disable-arp-ping -PE -PS80,443 -T4 172.20.10.0/28
+```
+
+The sidebar's **Demo hosts only** filter and `XAI_IDS_CAPTURE_ALLOWLIST` are
+independent gates; each keeps a flow when either its source or destination
+matches the respective list. Keep demo hosts to the individual monitor IP and,
+optionally, configured attacker IPs; use `XAI_IDS_CAPTURE_ALLOWLIST` for a
+broader subnet. A monitor-origin sweep still passes demo-only filtering with
+just the monitor IP listed because each outgoing probe has the monitor as its
+source endpoint.
+Ensure any capture allowlist and BPF expression also admit that source and
+packet direction. Background traffic can cross the heuristic thresholds, so
+an idle period is not guaranteed to be completely silent and a rule alert is
+not proof of an attack.
+
+### Service security configuration
+
+The FastAPI prediction, explanation, model-info, and global-importance routes
+require the `X-API-Key` header. Set `XAI_IDS_API_KEY` in the service environment;
+the key is never written to logs. Prediction and explanation requests are capped
+at 16 KiB and rate-limited to 30 requests per minute by default. Adjust these
+values with `XAI_IDS_MAX_REQUEST_BYTES`, `XAI_IDS_RATE_LIMIT_REQUESTS`, and
+`XAI_IDS_RATE_LIMIT_WINDOW_SECONDS` when deploying behind a production gateway.
+
+The Streamlit dashboard fails closed unless `XAI_IDS_DASHBOARD_PASSWORD_HASH` is
+set to the SHA-256 hex digest of the dashboard password. For example:
+
+```bash
+export XAI_IDS_API_KEY='set-this-in-a-secret-manager'
+export XAI_IDS_DASHBOARD_PASSWORD_HASH="$(printf '%s' 'use-a-secret-manager' | sha256sum | cut -d' ' -f1)"
+```
+
+Use TLS, a reverse proxy, secret-manager-backed environment variables, and an
+external rate limiter for internet-facing deployments. The built-in in-memory
+limiter is process-local and is defense in depth, not a replacement for gateway
+controls.
+
+### API load testing
+
+Load testing is kept out of the runtime image. Install the dev-only dependency
+with `./venv/bin/pip install -r requirements-loadtest.txt`, then run staged
+Locust tests using real ToN-IoT test rows:
+
+```bash
+XAI_IDS_API_KEY="$XAI_IDS_API_KEY" ./venv/bin/locust -f loadtest_locust.py \
+	--headless --host https://localhost:8443/api --users 50 --spawn-rate 2 \
+	--run-time 60s --tags predict --csv /tmp/xai_predict
+
+XAI_IDS_API_KEY="$XAI_IDS_API_KEY" ./venv/bin/locust -f loadtest_locust.py \
+	--headless --host https://localhost:8443/api --users 50 --spawn-rate 2 \
+	--run-time 60s --tags explain --csv /tmp/xai_explain
+```
+
+For capacity measurements, temporarily raise the API limiter through Compose
+environment substitution. Restore the default after testing; the default
+30-request/minute limiter is intentionally expected to return HTTP 429 under
+sustained load. Local Caddy certificates must be trusted by the load-test
+process, or replaced with a real certificate for non-local testing.
+
+### Container deployment
+
+The API and authenticated dashboard can be built and started with Docker Compose:
+
+```bash
+cp .env.example .env
+# Replace the values in .env with secret-manager-provided values.
+docker compose up --build
+```
+
+The image bakes in the approximately 59 MB LightGBM model, scaler, and inference
+metadata. The large raw datasets, training checkpoints, test artifacts, and
+unrelated models are excluded by `.dockerignore`. Caddy is the only host-exposed
+service: use `https://localhost:8443`, with `/api/*` routed to FastAPI and all
+other paths routed to Streamlit. The API and dashboard ports are internal
+Compose-only ports.
+
+For local development, Caddy uses `tls internal` and creates a self-signed
+certificate from its local CA. Use `curl -k` for a smoke test, or install Caddy's
+generated root certificate into your development trust store:
+
+```bash
+curl -k https://localhost:8443/api/health
+```
+
+For a real deployment, set `XAI_IDS_DOMAIN` to a DNS name pointing to the host,
+remove `tls internal` from `Caddyfile`, and expose ports 80 and 443 as needed.
+Caddy will then obtain and renew a Let's Encrypt certificate automatically. Do
+not use `tls internal` for public clients unless its root CA is distributed and
+trusted by those clients.
+
+Kafka and Elasticsearch are not included in the default Compose file because the
+current API/dashboard deployment does not require either service to start. They
+remain optional integrations and should be provisioned separately when needed.
+
+`.env` is gitignored and secrets are passed to application containers only at
+runtime; they are not copied into the image or Caddy configuration. This
+single-machine approach is appropriate for the portfolio deployment. A future
+cloud deployment should replace `.env` with the provider's secrets manager or
+container secret facility.
+
+## Outputs
+
+- `saved_models/lightgbm_model.pkl` and `saved_models/scaler.pkl`
+- `artifacts/feature_schema.json` and `artifacts/label_mapping.json`
+- `results/dataset_validation.json`, `results/metrics.json`, and `results/training_results.json`
+- `results/class_distribution.png`
+- `reports/classification_report.txt` and `reports/confusion_matrix.png`
+- `reports/shap/` and `reports/lime/`
+
+The schema records feature order, class IDs, invalid training-value counts, imputation policy, scaling policy, and constant features. Inference uses this same order and fitted preprocessing object.
+
+## Reproducibility and limitations
+
+The random state is `42`. Configuration lives in `config.py`, including row caps, split ratios, LightGBM parameters, and XAI sample size. The current unified schema maps CICIoT2023's 39 source columns into the project's 78-feature interface; unmapped slots are explicitly zero-filled. The full CICIoT2023 source is about 8.3 GB and was not run automatically because it can require substantial RAM and time. Metrics in generated artifacts are from the actual run, never placeholders.

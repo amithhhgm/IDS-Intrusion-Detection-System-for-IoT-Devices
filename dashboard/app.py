@@ -1,0 +1,1026 @@
+"""
+XAI-IDS: Real-Time XAI Dashboard
+Streamlit app — live alert stream, SHAP charts, LIME explanations, LLM summaries.
+Two role-based views: Technical and Non-Technical.
+
+Run: streamlit run dashboard/app.py
+"""
+
+import time
+import json
+import logging
+import os
+import hashlib
+import hmac
+from numbers import Real
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import plotly.express as px
+import streamlit as st
+from pathlib import Path
+from datetime import datetime
+from typing import Optional
+
+# ── Page config ────────────────────────────────────────────────
+st.set_page_config(
+    page_title="XAI-IDS Dashboard",
+    page_icon="🛡️",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# ── Paths ──────────────────────────────────────────────────────
+ROOT = Path(__file__).parent.parent
+import sys; sys.path.insert(0, str(ROOT))
+
+from config import (
+    LIVE_CAPTURE_ALLOWLIST, LIVE_CAPTURE_BPF, LIVE_CAPTURE_BROADCAST_CIDRS,
+    LIVE_CAPTURE_DENYLIST, LIVE_CAPTURE_DROP_PUBLIC, LIVE_CAPTURE_MODE,
+    LIVE_DEMO_HOSTS, LIVE_DEMO_HOSTS_ONLY, LIVE_CAPTURE_SOURCE_IP_WINDOWS,
+    LIVE_OOD_THRESHOLD, LIVE_SOURCE_WINDOW_PACKETS, LIVE_SOURCE_WINDOW_SECONDS,
+    LIVE_SCAN_DISTINCT_HOSTS, LIVE_SCAN_DISTINCT_PORTS, LIVE_SCAN_WINDOW_SECONDS,
+    MODEL_DIR, RESULT_DIR, LABEL_MAP, N_CLASSES,
+)
+from data.schema import FEATURE_NAMES
+from dashboard.traffic_safety import (
+    flow_is_allowed, is_impossible_network_label, load_ood_guard,
+    parse_demo_hosts, parse_networks,
+)
+logger = logging.getLogger("dashboard")
+LOW_CONFIDENCE_THRESHOLD = float(os.getenv("XAI_IDS_CONFIDENCE_THRESHOLD", "0.70"))
+WITHHELD_FLOWS_METRIC_LABEL = (
+    "N flows withheld (out-of-distribution or low confidence)"
+)
+
+
+def should_hide_noisy_alert(alert: dict) -> bool:
+    """Hide noisy model review/OOD findings while keeping rule alerts visible."""
+    if alert.get("rule_alert"):
+        return False
+    if alert.get("label", 0) < 0:
+        return True
+    if alert.get("needs_review") or alert.get("impossible_label"):
+        return True
+    return bool(alert.get("label", 0) > 0 and alert.get("confidence", 0.0) < LOW_CONFIDENCE_THRESHOLD)
+
+
+def get_visible_alerts(alerts: list) -> list:
+    """Return rule alerts and high-confidence attack predictions only."""
+    return [
+        alert for alert in alerts
+        if alert.get("rule_alert")
+        or (
+            alert.get("label", 0) > 0
+            and not should_hide_noisy_alert(alert)
+        )
+    ]
+
+
+def make_empty_alert_message(alerts: list) -> str:
+    """Report how many flows were withheld from the live alert stream."""
+    if not alerts:
+        return "No alerts yet. Waiting for traffic..."
+    hidden = [alert for alert in alerts if should_hide_noisy_alert(alert)]
+    if hidden:
+        return f"{len(hidden)} flows withheld (out-of-distribution or low confidence)."
+    return "No alerts yet. Waiting for traffic..."
+
+
+def on_demo_mode_change() -> None:
+    if st.session_state["demo_mode"]:
+        st.session_state["live_mode"] = False
+
+
+def on_live_mode_change() -> None:
+    if st.session_state["live_mode"]:
+        st.session_state["demo_mode"] = False
+
+
+def append_withheld_alert_log(alert: dict) -> None:
+    """Persist withheld-flow metadata to a capped JSONL audit log without payloads."""
+    if not alert:
+        return
+    log_dir = ROOT / "logs"
+    log_dir.mkdir(exist_ok=True)
+    log_path = log_dir / "withheld_flows.jsonl"
+    if log_path.exists() and log_path.stat().st_size > 1_048_576:
+        rotated = log_path.with_suffix(".1.jsonl")
+        if rotated.exists():
+            rotated.unlink()
+        log_path.replace(rotated)
+    payload = {
+        "timestamp": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+        "source_ip": alert.get("source_ip"),
+        "dest_ip": alert.get("dest_ip"),
+        "predicted_class": alert.get("class_name"),
+        "confidence": alert.get("confidence"),
+        "ood_score": alert.get("ood_score"),
+        "reason": alert.get("needs_review_reason") or (
+            "low confidence" if alert.get("label", 0) > 0 and alert.get("confidence", 0.0) < LOW_CONFIDENCE_THRESHOLD else "withheld by policy"
+        ),
+    }
+    with log_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, sort_keys=True) + "\n")
+
+
+def dedupe_ml_alert(alert: dict, recent: dict[tuple[str, int], float]) -> bool:
+    """Suppress repeated model alerts per source IP and class for 30 seconds."""
+    if alert.get("rule_alert") or alert.get("source_ip") is None or "label" not in alert:
+        return False
+    key = (alert.get("source_ip"), int(alert["label"]))
+    now = time.time()
+    for stale_key, stale_ts in list(recent.items()):
+        if now - stale_ts > 30.0:
+            del recent[stale_key]
+    if key in recent:
+        if now - recent[key] <= 30.0:
+            return True
+    recent[key] = now
+    return False
+
+
+def verify_dashboard_password(password: str, configured_hash: Optional[str]) -> bool:
+    """Compare a dashboard password against a SHA-256 hash without logging secrets."""
+    if not configured_hash:
+        return False
+    if password.strip() in {"", "password", "admin", "admin123", "secret", "dashboard"}:
+        return False
+    candidate = hashlib.sha256(password.encode("utf-8")).hexdigest()
+    return hmac.compare_digest(candidate, configured_hash)
+
+
+def require_dashboard_login() -> bool:
+    """Gate the dashboard with a per-session password login and basic lockout protection."""
+    if st.session_state.get("authenticated", False):
+        return True
+
+    configured_hash = os.getenv("XAI_IDS_DASHBOARD_PASSWORD_HASH")
+    st.title("XAI-IDS dashboard login")
+    if not configured_hash:
+        st.error("Dashboard authentication is not configured.")
+        return False
+
+    failures = st.session_state.setdefault("login_failures", [])
+    now = time.time()
+    failures[:] = [ts for ts in failures if now - ts < 300]
+    if len(failures) >= 5:
+        st.error("Too many failed login attempts. Please wait 5 minutes before retrying.")
+        return False
+
+    with st.form("dashboard_login"):
+        password = st.text_input("Password", type="password")
+        submitted = st.form_submit_button("Sign in", type="primary")
+    if submitted:
+        if verify_dashboard_password(password, configured_hash):
+            st.session_state["authenticated"] = True
+            failures.clear()
+            st.rerun()
+        failures.append(time.time())
+        st.error("Invalid credentials or weak password.")
+    return False
+
+
+def format_metric(value, spec=".4f", placeholder="N/A"):
+    """Format numeric dashboard values without applying numeric specs to placeholders."""
+    if isinstance(value, Real) and not isinstance(value, bool):
+        return format(value, spec)
+    return placeholder
+
+# ── Colour palette ─────────────────────────────────────────────
+NAVY   = "#0D2B55"
+BLUE   = "#1A56A0"
+TEAL   = "#0F7B6C"
+RED    = "#C0392B"
+ORANGE = "#BA7517"
+WHITE  = "#FFFFFF"
+
+SEVERITY_COLOUR = {
+    "Critical": RED,
+    "High":     ORANGE,
+    "Medium":   "#F39C12",
+    "Review":   "#7F77DD",
+    "Low":      TEAL,
+    "Normal":   TEAL,
+    "Info":     BLUE,
+}
+
+
+# ── CSS ────────────────────────────────────────────────────────
+def inject_css():
+    st.markdown("""
+    <style>
+    .metric-card {
+        background: #F0F4FA; border-radius: 8px;
+        padding: 14px 18px; margin-bottom: 8px;
+        border-left: 4px solid #1A56A0;
+    }
+    .alert-critical { border-left: 4px solid #C0392B !important; background: #FEF0EE !important; }
+    .alert-high     { border-left: 4px solid #BA7517 !important; background: #FFF8EC !important; }
+    .alert-normal   { border-left: 4px solid #0F7B6C !important; background: #E1F5EE !important; }
+    .alert-review   { border-left: 4px solid #7F77DD !important; background: #F3F0FF !important; }
+    .llm-box {
+        background: #EEF4FB; border-radius: 8px;
+        padding: 14px; border: 1px solid #BDD5ED;
+        font-size: 14px; line-height: 1.6;
+    }
+    .badge {
+        display: inline-block; padding: 3px 10px;
+        border-radius: 12px; font-size: 12px;
+        font-weight: bold; color: white;
+    }
+    </style>
+    """, unsafe_allow_html=True)
+
+
+# ── Session state ──────────────────────────────────────────────
+def init_state():
+    defaults = {
+        "alerts":        [],
+        "authenticated": False,
+        "model_loaded":  False,
+        "lgbm":          None,
+        "shap_exp":      None,
+        "lime_exp":      None,
+        "llm_exp":       None,
+        "onnx_engine":   None,
+        "scaler":        None,
+        "ood_guard":     None,
+        "live_capture":  None,
+        "live_capture_config": None,
+        "global_shap":   None,
+        "n_processed":   0,
+        "n_detected":    0,
+        "n_ood":         0,
+        "n_withheld":    0,
+        "recent_ml_alerts": {},
+        "view":          "Technical",
+    }
+    for k, v in defaults.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
+
+
+@st.cache_resource
+def load_models():
+    """Load all models once and cache."""
+    from models.lightgbm_model import LightGBMDetector
+    from models.onnx_export import ONNXInferenceEngine
+    from data.preprocessing import load_scaler
+    from xai.shap_explainer import TreeSHAPExplainer
+    from xai.llm_explainer import LLMExplainer
+
+    lgbm = LightGBMDetector()
+    try:
+        lgbm.load()
+        loaded = True
+    except Exception:
+        logger.exception("lightgbm_load_failed")
+        loaded = False
+
+    shap_exp = TreeSHAPExplainer(lgbm) if loaded else None
+
+    try:
+        onnx_engine = ONNXInferenceEngine()
+    except Exception:
+        onnx_engine = None
+
+    llm_exp = LLMExplainer()
+    try:
+        scaler = load_scaler()
+    except Exception as exc:
+        logger.warning("Scaler load failed: %s", exc)
+        scaler = None
+
+    try:
+        ood_guard = load_ood_guard()
+    except Exception as exc:
+        logger.warning("Live OOD reference load failed: %s", exc)
+        ood_guard = None
+
+    return lgbm if loaded else None, shap_exp, onnx_engine, llm_exp, scaler, ood_guard
+
+
+def get_severity(label: int, confidence: float) -> str:
+    if label < 0:
+        return "Info"
+    if label == 0:
+        return "Normal"
+    if confidence < LOW_CONFIDENCE_THRESHOLD:
+        return "Review"
+    if confidence >= 0.95:
+        return "Critical"
+    if confidence >= 0.80:
+        return "High"
+    if confidence >= 0.60:
+        return "Medium"
+    return "Low"
+
+
+def is_low_confidence_alert(alert: dict) -> bool:
+    """Derive review state from the prediction, never from stale display metadata."""
+    return bool(alert.get("needs_review")) or (
+        alert.get("label", 0) > 0
+        and alert.get("confidence", 0.0) < LOW_CONFIDENCE_THRESHOLD
+    )
+
+
+def generate_demo_alert() -> dict:
+    """Generate a synthetic demo alert when no live stream is available."""
+    import random
+    attack_labels = [1, 2, 8, 11, 15, 20, 24, 0, 0, 0]  # weighted toward normal
+    label = random.choice(attack_labels)
+    confidence = random.uniform(0.75, 0.99) if label > 0 else random.uniform(0.88, 0.99)
+    x_demo = np.random.rand(78).astype(np.float32)
+    # Simulate realistic values
+    x_demo[0]  = np.random.exponential(0.3)   # flow_duration
+    x_demo[14] = np.random.exponential(0.5)   # flow_packets_per_sec
+    x_demo[21] = np.random.uniform(0, 1)      # syn_flag_count (high for DDoS)
+
+    return {
+        "timestamp":   datetime.now().strftime("%H:%M:%S.%f")[:12],
+        "source_ip":   f"192.168.{random.randint(1,10)}.{random.randint(2,254)}",
+        "dest_ip":     f"10.0.0.{random.randint(1,50)}",
+        "label":       label,
+        "class_name":  LABEL_MAP.get(label, "Unknown"),
+        "confidence":  round(confidence, 4),
+        "severity":    get_severity(label, confidence),
+        "features":    x_demo,
+        "shap_result": None,
+        "lime_result": None,
+        "llm_summary": None,
+    }
+
+
+def make_review_summary(summary: str) -> str:
+    """Replace firm blocking advice when the prediction is below the review threshold."""
+    recommendation = "Recommended action:"
+    explanation = summary.split(recommendation, 1)[0].rstrip(" .")
+    return (
+        f"Low confidence ({LOW_CONFIDENCE_THRESHOLD:.0%} threshold): needs review before "
+        f"action. {explanation}. Recommended action: review the traffic and corroborate "
+        "with additional signals; do not block based on this alert alone."
+    )
+
+
+def make_rule_alert(rule: dict) -> dict:
+    """Adapt a packet heuristic event to the dashboard alert contract."""
+    return {
+        "timestamp": datetime.fromtimestamp(rule["timestamp"]).strftime("%H:%M:%S.%f")[:12],
+        "source_ip": rule["source_ip"],
+        "dest_ip": rule["dest_ip"],
+        "label": -2,
+        "class_name": rule["alert_type"],
+        "confidence": None,
+        "severity": "Review",
+        "traffic_label": "Live",
+        "alert_source": "Rule",
+        "rule_alert": True,
+        "needs_review": True,
+        "needs_review_reason": (
+            "A rule-based scan heuristic threshold was reached. Verify the traffic; "
+            "this is not a trained detector and does not recommend blocking."
+        ),
+        "features": None,
+        "shap_result": None,
+        "lime_result": None,
+        "llm_summary": rule["explanation"],
+    }
+
+
+# ── Sidebar ─────────────────────────────────────────────────────
+def render_sidebar():
+    from dashboard.live_capture import detect_interface
+
+    with st.sidebar:
+        st.image("https://via.placeholder.com/200x60?text=XAI-IDS", width=200)
+        st.markdown("---")
+
+        st.session_state["view"] = st.radio(
+            "👤 View mode",
+            ["Technical", "Non-Technical"],
+            index=0 if st.session_state["view"] == "Technical" else 1,
+        )
+
+        st.markdown("---")
+        st.markdown("### ⚙️ Settings")
+        refresh = st.slider("Refresh interval (s)", 1, 10, 2)
+        max_alerts = st.slider("Max alerts shown", 10, 200, 50)
+
+        if st.session_state.get("demo_mode") and st.session_state.get("live_mode"):
+            st.session_state["demo_mode"] = False
+
+        demo_mode = st.checkbox(
+            "Demo mode",
+            value=st.session_state.get("demo_mode", False),
+            key="demo_mode",
+            on_change=on_demo_mode_change,
+        )
+        live_mode = st.checkbox(
+            "Live capture mode",
+            value=st.session_state.get("live_mode", False),
+            key="live_mode",
+            on_change=on_live_mode_change,
+        )
+        if demo_mode:
+            st.warning("DEMO DATA, NOT REAL TRAFFIC")
+        interface = detect_interface()
+        flow_timeout = 60.0
+        bpf_filter = LIVE_CAPTURE_BPF
+        drop_public = LIVE_CAPTURE_DROP_PUBLIC
+        demo_hosts_only = False
+        demo_hosts = LIVE_DEMO_HOSTS
+        ood_threshold = LIVE_OOD_THRESHOLD
+        source_ip_windows = LIVE_CAPTURE_SOURCE_IP_WINDOWS
+        source_window_packets = LIVE_SOURCE_WINDOW_PACKETS
+        source_window_seconds = LIVE_SOURCE_WINDOW_SECONDS
+        if live_mode:
+            interface = st.text_input("Capture interface", value=interface)
+            flow_timeout = st.number_input(
+                "Flow timeout (seconds)", min_value=5.0, max_value=3600.0,
+                value=60.0, step=5.0,
+            )
+            bpf_filter = st.text_input("BPF filter", value=LIVE_CAPTURE_BPF)
+            drop_public = st.checkbox(
+                "Drop public endpoints", value=LIVE_CAPTURE_DROP_PUBLIC
+            )
+            demo_hosts_only = st.checkbox("Demo hosts only", value=LIVE_DEMO_HOSTS_ONLY)
+            demo_hosts = st.text_input(
+                "Demo host IPs", value=LIVE_DEMO_HOSTS,
+                disabled=not demo_hosts_only,
+            )
+            ood_threshold = st.slider(
+                "OOD threshold (fraction)", min_value=0.0, max_value=1.0,
+                value=min(max(LIVE_OOD_THRESHOLD, 0.0), 1.0), step=0.01,
+            )
+            source_ip_windows = st.checkbox(
+                "Aggregate by source IP window",
+                value=LIVE_CAPTURE_SOURCE_IP_WINDOWS,
+            )
+            if source_ip_windows:
+                source_window_packets = st.number_input(
+                    "Packets per source window", min_value=1, max_value=1000,
+                    value=min(max(LIVE_SOURCE_WINDOW_PACKETS, 1), 1000), step=1,
+                )
+                source_window_seconds = st.number_input(
+                    "Source window limit (seconds)", min_value=0.1, max_value=60.0,
+                    value=min(max(LIVE_SOURCE_WINDOW_SECONDS, 0.1), 60.0), step=0.1,
+                )
+            if demo_hosts_only and not demo_hosts.strip():
+                st.warning("Configure demo host IPs; no live flows will be kept.")
+            elif demo_hosts.strip():
+                try:
+                    parse_demo_hosts(demo_hosts)
+                except ValueError:
+                    st.warning("Demo hosts must be individual IP addresses, not CIDRs or subnets.")
+            st.caption("Live mode uses real packets only; demo mode is ignored while enabled.")
+
+        st.markdown("---")
+        st.markdown("### 📊 System Status")
+        col1, col2, col3, col4 = st.columns(4)
+        with col1:
+            st.metric("Processed", st.session_state["n_processed"])
+        with col2:
+            st.metric("Detected",  st.session_state["n_detected"])
+        with col3:
+            st.metric("OOD withheld", st.session_state["n_ood"])
+        with col4:
+            st.metric(
+                WITHHELD_FLOWS_METRIC_LABEL,
+                st.session_state["n_withheld"],
+            )
+
+        if live_mode and st.session_state.get("live_capture") is not None:
+            capture = st.session_state["live_capture"]
+            with st.expander("Capture diagnostics", expanded=False):
+                st.json(getattr(capture, "metrics", {}))
+
+        return (
+            refresh, max_alerts, demo_mode, live_mode, interface, flow_timeout,
+            bpf_filter, drop_public, demo_hosts_only, demo_hosts, ood_threshold,
+            source_ip_windows, source_window_packets, source_window_seconds,
+        )
+
+
+# ── Main content ─────────────────────────────────────────────────
+def render_header():
+    col1, col2, col3 = st.columns([2, 1, 1])
+    with col1:
+        st.markdown(f"""
+        <h1 style='color:{NAVY}; margin-bottom:0'>
+            🛡️ XAI-IDS — IoT Intrusion Detection
+        </h1>
+        <p style='color:#666; margin-top:4px'>
+            K S Institute of Technology | Real-Time Dashboard
+        </p>
+        """, unsafe_allow_html=True)
+    with col2:
+        n = st.session_state["n_processed"]
+        detected = st.session_state["n_detected"]
+        rate = (detected / max(n, 1)) * 100
+        st.metric("Detection Rate", f"{rate:.1f}%", delta=None)
+    with col3:
+        st.metric("Alerts Today", st.session_state["n_detected"])
+
+
+def render_alert_stream(alerts: list, view: str):
+    st.markdown("### 🔴 Live Alert Stream")
+    visible_alerts = get_visible_alerts(alerts)
+    if not alerts:
+        st.info("No alerts yet. Waiting for traffic...")
+        return
+    if not visible_alerts:
+        st.info(make_empty_alert_message(alerts))
+        return
+
+    for alert_index, alert in enumerate(reversed(visible_alerts[-20:])):
+        label    = alert["label"]
+        sev      = (
+            alert["severity"]
+            if alert.get("needs_review") or label < 0
+            else get_severity(label, alert.get("confidence", 0.0))
+        )
+        needs_review = is_low_confidence_alert(alert)
+        col      = SEVERITY_COLOUR.get(sev, BLUE)
+        css_cls  = f"alert-{'review' if needs_review else 'critical' if sev=='Critical' else 'high' if sev=='High' else 'normal'}"
+        alert_name = alert["class_name"]
+        if needs_review and not alert.get("impossible_label") and not alert.get("rule_alert"):
+            alert_name = f"Needs review: {alert_name}"
+        confidence = alert.get("confidence")
+        confidence_display = f"{confidence:.1%}" if confidence is not None else "N/A"
+        source_markers = [
+            marker for marker in (alert.get("alert_source"), alert.get("traffic_label"))
+            if marker
+        ]
+        source_label = f"{' | '.join(source_markers)} | " if source_markers else ""
+
+        if view == "Technical":
+            with st.expander(
+                f"🕐 {alert['timestamp']} | "
+                f"{source_label}"
+                f"{'⚠️' if label > 0 or alert.get('rule_alert') else 'ℹ️' if label < 0 else '✅'} {alert_name} | "
+                f"{alert['source_ip']} → {alert['dest_ip']} | "
+                f"Conf: {confidence_display}",
+                expanded=(label > 0 and alert.get("llm_summary") is not None)
+            ):
+                c1, c2 = st.columns(2)
+                with c1:
+                    st.markdown(f"**Severity:** "
+                                f"<span class='badge' style='background:{col}'>{sev}</span>",
+                                unsafe_allow_html=True)
+                    st.markdown(f"**Attack type:** {alert_name}")
+                    st.markdown(f"**Confidence:** {confidence_display}")
+                    st.markdown(f"**Source IP:** `{alert['source_ip']}`")
+                    if alert.get("rule_alert"):
+                        st.caption("Rule-based heuristic; not a trained detector.")
+                    if needs_review:
+                        st.warning(alert.get(
+                            "needs_review_reason",
+                            f"Low confidence: below the {LOW_CONFIDENCE_THRESHOLD:.0%} "
+                            "review threshold.",
+                        ))
+
+                with c2:
+                    # SHAP mini bar chart
+                    if alert.get("shap_result") and alert["shap_result"].get("top_features"):
+                        top = alert["shap_result"]["top_features"][:5]
+                        fig = go.Figure(go.Bar(
+                            x=[f["shap_value"] for f in top],
+                            y=[f["name"] for f in top],
+                            orientation="h",
+                            marker_color=[RED if v > 0 else TEAL
+                                          for v in [f["shap_value"] for f in top]],
+                        ))
+                        fig.update_layout(
+                            title="SHAP Local Attribution",
+                            height=200, margin=dict(l=0, r=0, t=30, b=0),
+                            paper_bgcolor="white",
+                        )
+                        st.plotly_chart(
+                            fig,
+                            width="stretch",
+                            key=f"alert-shap-{alert_index}-{alert['timestamp']}",
+                        )
+
+                if alert.get("ood_score") is not None:
+                    st.markdown(f"**OOD score:** {alert['ood_score']:.1%}")
+                    if alert.get("ood_features"):
+                        st.caption(
+                            "Outside training p01-p99: "
+                            + ", ".join(alert["ood_features"])
+                        )
+                if alert.get("raw_features") is not None:
+                    with st.expander("Raw flow features before scaling"):
+                        st.dataframe(
+                            pd.DataFrame({
+                                "Feature": FEATURE_NAMES,
+                                "Raw value": alert["raw_features"],
+                            }),
+                            hide_index=True,
+                            height=280,
+                        )
+
+                if alert.get("llm_summary"):
+                    explanation_title = (
+                        "Rule explanation" if alert.get("rule_alert") else "AI Explanation"
+                    )
+                    st.markdown(
+                        f"<div class='llm-box'>"
+                        f"<b>{explanation_title}:</b><br>{alert['llm_summary']}"
+                        f"</div>",
+                        unsafe_allow_html=True
+                    )
+        else:
+            # Non-Technical View: Only severity badge + LLM summary
+            if label != 0:
+                llm = alert.get("llm_summary", "Generating explanation...")
+                st.markdown(
+                    f"<div class='metric-card {css_cls}'>"
+                    f"<b>🕐 {alert['timestamp']}</b> — "
+                    f"<span class='badge' style='background:{col}'>{sev}</span> "
+                    f"{source_label}"
+                    f"{alert_name}<br>"
+                    f"<small style='color:#666'>From: {alert['source_ip']}</small><br><br>"
+                    f"{llm}"
+                    f"</div>",
+                    unsafe_allow_html=True
+                )
+
+
+def render_global_shap():
+    """Global SHAP feature importance bar chart."""
+    st.markdown("### 📊 Global Feature Importance (TreeSHAP)")
+
+    shap_csv = MODEL_DIR / "global_shap_importance.csv"
+    if shap_csv.exists():
+        df = pd.read_csv(shap_csv).head(15)
+        fig = px.bar(
+            df, x="importance_mean", y="feature",
+            orientation="h",
+            color="importance_mean",
+            color_continuous_scale=["#E6F1FB", NAVY],
+            error_x="importance_std",
+            labels={"importance_mean": "Mean |SHAP|", "feature": "Feature"},
+            title="Top-15 Features by Global SHAP Importance",
+        )
+        fig.update_layout(
+            height=480, showlegend=False,
+            coloraxis_showscale=False,
+            paper_bgcolor="white",
+        )
+        st.plotly_chart(fig, width="stretch", key="global-shap")
+    else:
+        st.info("Run `python train.py` first to generate SHAP importance.")
+
+
+def render_metrics_panel():
+    """Key performance metrics cards."""
+    st.markdown("### 📈 System Metrics")
+
+    result_file = RESULT_DIR / "training_results.json"
+    if result_file.exists():
+        with open(result_file) as f:
+            res = json.load(f)
+
+        edge_file = RESULT_DIR / "onnx_edge_report.json"
+        edge_res = json.loads(edge_file.read_text()) if edge_file.exists() else {}
+        federated_file = RESULT_DIR / "federated_ton_iot_results.json"
+        federated_res = (
+            json.loads(federated_file.read_text())
+            if federated_file.exists() else {}
+        )
+
+        cols = st.columns(5)
+        metrics = res.get("metrics", {})
+        benchmark = edge_res.get("benchmark_cpu", {})
+        federated_runs = federated_res.get("results", {})
+        fedavg = federated_runs.get("fedavg", [])
+        final_fedavg = fedavg[-1] if fedavg else {}
+
+        with cols[0]:
+            st.metric("Macro F1", format_metric(metrics.get("macro_f1")))
+        with cols[1]:
+            latency = format_metric(benchmark.get("mean_ms"), ".3f")
+            st.metric("Inference Latency",
+                      f"{latency} ms" if latency != "N/A" else latency,
+                      delta="Edge target: <2ms")
+        with cols[2]:
+            size = format_metric(edge_res.get("int8_size_mb"), ".3f")
+            st.metric("Model Size",
+                      f"{size} MB" if size != "N/A" else size,
+                      delta="INT8 ONNX")
+        with cols[3]:
+            fed_f1 = format_metric(final_fedavg.get("macro_f1"))
+            st.metric("Federated Macro F1", fed_f1)
+        with cols[4]:
+            st.metric("XAI Faithfulness ΔAcc", "N/A")
+    else:
+        st.info("No training results found. Run `python train.py` first.")
+
+
+def render_attack_distribution(alerts: list):
+    """Pie chart of detected attack types."""
+    if not alerts:
+        return
+    attack_alerts = [
+        a for a in alerts if a["label"] > 0 and not a.get("needs_review")
+    ]
+    if not attack_alerts:
+        return
+
+    counts = {}
+    for a in attack_alerts:
+        name = a["class_name"]
+        family = name.split("-")[0] if "-" in name else name
+        counts[family] = counts.get(family, 0) + 1
+
+    fig = go.Figure(go.Pie(
+        labels=list(counts.keys()),
+        values=list(counts.values()),
+        hole=0.4,
+        marker_colors=[RED, ORANGE, BLUE, TEAL, "#7F77DD", "#1D9E75", "#888"],
+    ))
+    fig.update_layout(
+        title="Attack Family Distribution",
+        height=320, paper_bgcolor="white",
+        legend=dict(orientation="v", x=1.0),
+    )
+    st.plotly_chart(fig, width="stretch", key="attack-distribution")
+
+
+def enrich_alert(
+    alert: dict,
+    lgbm,
+    scaler,
+    shap_exp,
+    llm_exp,
+    scale_features: bool = False,
+    ood_guard=None,
+    ood_threshold: float = LIVE_OOD_THRESHOLD,
+) -> dict:
+    """Run one alert through the same prediction and explanation pipeline as the API."""
+    features = alert["features"]
+    if scale_features:
+        raw_features = np.asarray(features, dtype=np.float32).reshape(-1)
+        alert["raw_features"] = raw_features.copy()
+        ood_score = ood_guard.score(raw_features) if ood_guard is not None else 1.0
+        alert["ood_score"] = ood_score
+        if ood_guard is None or ood_score >= ood_threshold:
+            alert.update({
+                "label": -1,
+                "class_name": "Unknown / Out-of-distribution",
+                "confidence": 0.0,
+                "severity": "Info",
+                "ood": True,
+                "ood_features": (
+                    ood_guard.out_of_range_features(raw_features)
+                    if ood_guard is not None else []
+                ),
+                "llm_summary": (
+                    "OOD guard withheld classification; no attack class was assigned "
+                    "and no block recommendation was produced."
+                ),
+            })
+            logger.info(
+                "live_flow_ood_flagged score=%.4f threshold=%.4f features=%d",
+                ood_score, ood_threshold, len(alert["ood_features"]),
+            )
+            return alert
+        if scaler is None:
+            raise RuntimeError("Trained feature scaler is unavailable for live capture")
+        from data.preprocessing import scale
+        features = scale(np.asarray(features, dtype=np.float32).reshape(1, -1), scaler)[0]
+        alert["features"] = features
+
+    if lgbm is None:
+        return alert
+    label, confidence, _ = lgbm.predict_single(features)
+    alert["label"] = int(label)
+    alert["class_name"] = LABEL_MAP.get(int(label), "Unknown")
+    alert["confidence"] = float(confidence)
+    alert["severity"] = get_severity(int(label), float(confidence))
+
+    if is_impossible_network_label(
+        label,
+        is_ip_flow=alert.get("live_capture", False),
+        protocol=alert.get("protocol"),
+        src_port=alert.get("source_port"),
+        dst_port=alert.get("dest_port"),
+        packet_rate=alert.get("packet_rate"),
+    ):
+        alert.update({
+            "class_name": "Needs review",
+            "severity": "Review",
+            "needs_review": True,
+            "impossible_label": True,
+            "needs_review_reason": (
+                "ARP spoofing is link-layer traffic and cannot be inferred from "
+                "this IP flow. Review without blocking."
+            ),
+            "llm_summary": (
+                "The predicted ARP spoofing label is incompatible with this IP flow. "
+                "Needs review; no block recommendation."
+            ),
+            "shap_result": None,
+        })
+        return alert
+
+    if label > 0 and shap_exp is not None and shap_exp.explainer is not None:
+        shap_result = shap_exp.explain_local(features, class_idx=int(label))
+        alert["shap_result"] = shap_result
+        if llm_exp is not None:
+            alert["llm_summary"] = llm_exp.explain(
+                shap_result, alert["confidence"], alert["source_ip"]
+            )["summary"]
+            if is_low_confidence_alert(alert):
+                alert["llm_summary"] = make_review_summary(alert["llm_summary"])
+    return alert
+
+
+# ── Main app ─────────────────────────────────────────────────────
+def main():
+    inject_css()
+    init_state()
+    if not require_dashboard_login():
+        return
+
+    (
+        refresh, max_alerts, demo_mode, live_mode, interface, flow_timeout,
+        bpf_filter, drop_public, demo_hosts_only, demo_hosts_text, ood_threshold,
+        source_ip_windows, source_window_packets, source_window_seconds,
+    ) = render_sidebar()
+    render_header()
+    st.markdown("---")
+
+    @st.fragment(run_every=refresh)
+    def dashboard_fragment():
+        # Load models
+        if not st.session_state["model_loaded"]:
+            with st.spinner("Loading models..."):
+                lgbm, shap_exp, onnx_engine, llm_exp, scaler, ood_guard = load_models()
+                st.session_state.update({
+                    "lgbm":         lgbm,
+                    "shap_exp":     shap_exp,
+                    "onnx_engine":  onnx_engine,
+                    "llm_exp":      llm_exp,
+                    "scaler":       scaler,
+                    "ood_guard":    ood_guard,
+                    "model_loaded": True,
+                })
+            st.success("Models loaded ✓")
+
+        lgbm     = st.session_state["lgbm"]
+        shap_exp = st.session_state["shap_exp"]
+        llm_exp  = st.session_state["llm_exp"]
+        new_alerts = []
+        if live_mode:
+            from dashboard.live_capture import LivePacketCapture
+
+            allowlist = parse_networks(LIVE_CAPTURE_ALLOWLIST)
+            denylist = parse_networks(LIVE_CAPTURE_DENYLIST)
+            broadcast_networks = parse_networks(LIVE_CAPTURE_BROADCAST_CIDRS)
+            try:
+                demo_hosts = parse_demo_hosts(demo_hosts_text)
+            except ValueError:
+                demo_hosts = ()
+
+            def address_filter(source_ip, dest_ip):
+                return flow_is_allowed(
+                    source_ip,
+                    dest_ip,
+                    allowlist=allowlist,
+                    denylist=denylist,
+                    broadcast_networks=broadcast_networks,
+                    drop_public=drop_public,
+                    demo_only=demo_hosts_only,
+                    demo_hosts=demo_hosts,
+                )
+
+            capture_config = (
+                interface, flow_timeout, bpf_filter, drop_public,
+                demo_hosts_only, demo_hosts_text, source_ip_windows,
+                source_window_packets, source_window_seconds,
+                LIVE_SCAN_DISTINCT_HOSTS, LIVE_SCAN_DISTINCT_PORTS,
+                LIVE_SCAN_WINDOW_SECONDS,
+            )
+            capture = st.session_state.get("live_capture")
+            if capture is None or st.session_state.get("live_capture_config") != capture_config:
+                if capture is not None:
+                    capture.stop()
+                capture = LivePacketCapture(
+                    interface,
+                    flow_timeout,
+                    bpf_filter=bpf_filter,
+                    address_filter=address_filter,
+                    source_ip_windows=source_ip_windows,
+                    source_window_packets=source_window_packets,
+                    source_window_seconds=source_window_seconds,
+                    scan_distinct_hosts=LIVE_SCAN_DISTINCT_HOSTS,
+                    scan_distinct_ports=LIVE_SCAN_DISTINCT_PORTS,
+                    scan_window_seconds=LIVE_SCAN_WINDOW_SECONDS,
+                )
+                capture.arp_allowlist = allowlist
+                capture.arp_denylist = denylist
+                capture.arp_broadcast_networks = broadcast_networks
+                capture.arp_drop_public = drop_public
+                capture.arp_demo_only = demo_hosts_only
+                capture.arp_demo_hosts = demo_hosts
+                st.session_state["live_capture"] = capture
+                st.session_state["live_capture_config"] = capture_config
+                capture.start()
+            if capture.error:
+                st.error(capture.error)
+            elif capture.running:
+                st.info(f"Capturing live packets on `{capture.interface}`; completed flows appear after {flow_timeout:g}s of inactivity.")
+            for rule in capture.poll_rule_alerts():
+                new_alerts.append(make_rule_alert(rule))
+            for flow in capture.poll_completed():
+                src_ip, src_port = flow.forward_endpoint
+                endpoints = list(flow.key[:2])
+                dst_ip, dst_port = endpoints[0] if endpoints[0] != flow.forward_endpoint else endpoints[1]
+                flow_features = flow.to_features()
+                packet_rate = (
+                    flow.packet_count / (flow.last_seen - flow.first_seen)
+                    if flow.last_seen > flow.first_seen else 0.0
+                )
+                alert = {
+                    "timestamp": datetime.fromtimestamp(flow.last_seen).strftime("%H:%M:%S.%f")[:12],
+                    "source_ip": src_ip, "dest_ip": dst_ip,
+                    "label": 0, "class_name": "Unclassified", "confidence": 0.0,
+                    "severity": "Normal", "features": flow_features,
+                    "shap_result": None, "lime_result": None, "llm_summary": None,
+                    "source_port": src_port, "dest_port": dst_port, "live_capture": True,
+                    "protocol": flow.packets[0].protocol if flow.packets else None,
+                    "packet_rate": packet_rate,
+                    "ood_threshold": ood_threshold,
+                }
+                try:
+                    new_alerts.append(enrich_alert(
+                        alert, lgbm, st.session_state["scaler"], shap_exp, llm_exp,
+                        scale_features=True,
+                        ood_guard=st.session_state["ood_guard"],
+                        ood_threshold=ood_threshold,
+                    ))
+                except Exception:
+                    logger.exception("live_capture_inference_failed")
+                    alert["llm_summary"] = "Prediction unavailable; review service logs."
+                    new_alerts.append(alert)
+        elif demo_mode:
+            if st.session_state.get("live_capture") is not None:
+                st.session_state["live_capture"].stop()
+                st.session_state["live_capture"] = None
+                st.session_state["live_capture_config"] = None
+            alert = generate_demo_alert()
+            try:
+                new_alerts.append(enrich_alert(alert, lgbm, None, shap_exp, llm_exp))
+            except Exception:
+                logger.exception("demo_inference_failed")
+                alert["llm_summary"] = "Explanation unavailable; review service logs."
+                new_alerts.append(alert)
+        elif st.session_state.get("live_capture") is not None:
+            st.session_state["live_capture"].stop()
+            st.session_state["live_capture"] = None
+            st.session_state["live_capture_config"] = None
+
+        ood_batch_count = sum(alert.get("ood", False) for alert in new_alerts)
+        if ood_batch_count:
+            logger.info("live_ood_flows_flagged=%d", ood_batch_count)
+
+        recent_ml_alerts = st.session_state.setdefault("recent_ml_alerts", {})
+        for alert in new_alerts:
+            if dedupe_ml_alert(alert, recent_ml_alerts):
+                continue
+            st.session_state["alerts"].append(alert)
+            st.session_state["n_processed"] += 1
+            if should_hide_noisy_alert(alert):
+                st.session_state["n_withheld"] += 1
+            if alert.get("ood"):
+                st.session_state["n_ood"] += 1
+            if alert["label"] > 0 and not alert.get("needs_review"):
+                st.session_state["n_detected"] += 1
+        for alert in new_alerts:
+            if should_hide_noisy_alert(alert):
+                append_withheld_alert_log(alert)
+        if len(st.session_state["alerts"]) > max_alerts:
+            st.session_state["alerts"] = st.session_state["alerts"][-max_alerts:]
+        if st.session_state.get("live_capture") is not None:
+            st.session_state["live_capture"].metrics["flows_withheld"] = st.session_state["n_withheld"]
+            st.session_state["live_capture"].metrics["rule_alerts_raised"] = (
+                st.session_state["live_capture"].metrics.get("rule_alerts_raised", 0)
+            )
+
+        render_metrics_panel()
+        st.markdown("---")
+
+        col_left, col_right = st.columns([2, 1])
+        with col_left:
+            render_alert_stream(st.session_state["alerts"], st.session_state["view"])
+        with col_right:
+            render_global_shap()
+            render_attack_distribution(st.session_state["alerts"])
+
+    dashboard_fragment()
+
+
+if __name__ == "__main__":
+    main()

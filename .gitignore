@@ -1,0 +1,62 @@
+# Python environments, bytecode, test/type/lint caches
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.agents/
+.claude/
+
+# Local datasets and packet captures
+raw_data/
+*.csv
+*.parquet
+!tests/fixtures/**/*.csv
+!tests/fixtures/*.csv
+!tests/fixtures/**/*.parquet
+!tests/fixtures/*.parquet
+*.pcap
+*.pcapng
+
+# Local configuration, logs, and runtime databases
+.env
+.env.*
+!.env.example
+logs/
+*.log
+*.sqlite
+*.sqlite3
+*.db
+*.jsonl
+withheld_flows*.jsonl
+
+# Generated results, reports, caches, and figures
+results/
+reports/
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.svg
+*_cache.json
+
+# Trained or exported model artifacts
+saved_models/
+*.pkl
+*.onnx
+*.joblib
+*.h5
+*.pt
+
+# Generated/large archives
+*.tar.gz
+*.tgz
+
+# Editor and operating-system files
+.DS_Store
+.idea/
+.vscode/

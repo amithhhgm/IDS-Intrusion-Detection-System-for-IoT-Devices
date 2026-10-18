@@ -1,0 +1,81 @@
+services:
+  api:
+    build:
+      context: .
+      target: runtime
+    image: xai-ids-service:local
+    command: ["uvicorn", "dashboard.api:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      XAI_IDS_API_KEY: ${XAI_IDS_API_KEY:?Set XAI_IDS_API_KEY}
+      XAI_IDS_LOG_LEVEL: ${XAI_IDS_LOG_LEVEL:-INFO}
+      XAI_IDS_RATE_LIMIT_REQUESTS: ${XAI_IDS_RATE_LIMIT_REQUESTS:-30}
+      XAI_IDS_RATE_LIMIT_WINDOW_SECONDS: ${XAI_IDS_RATE_LIMIT_WINDOW_SECONDS:-60}
+      XAI_IDS_MAX_REQUEST_BYTES: ${XAI_IDS_MAX_REQUEST_BYTES:-16384}
+    expose:
+      - "8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
+  dashboard:
+    build:
+      context: .
+      target: runtime
+    image: xai-ids-service:local
+    command: ["streamlit", "run", "dashboard/app.py", "--server.address=0.0.0.0", "--server.port=8501"]
+    environment:
+      XAI_IDS_DASHBOARD_PASSWORD_HASH: ${XAI_IDS_DASHBOARD_PASSWORD_HASH:?Set XAI_IDS_DASHBOARD_PASSWORD_HASH}
+      XAI_IDS_LOG_LEVEL: ${XAI_IDS_LOG_LEVEL:-INFO}
+      XAI_IDS_CAPTURE_BPF: ${XAI_IDS_CAPTURE_BPF:-}
+      XAI_IDS_CAPTURE_ALLOWLIST: ${XAI_IDS_CAPTURE_ALLOWLIST:-}
+      XAI_IDS_CAPTURE_DENYLIST: ${XAI_IDS_CAPTURE_DENYLIST:-}
+      XAI_IDS_CAPTURE_BROADCAST_CIDRS: ${XAI_IDS_CAPTURE_BROADCAST_CIDRS:-255.255.255.255/32}
+      XAI_IDS_DROP_PUBLIC: ${XAI_IDS_DROP_PUBLIC:-false}
+      XAI_IDS_SOURCE_IP_WINDOWS: ${XAI_IDS_SOURCE_IP_WINDOWS:-false}
+      XAI_IDS_SOURCE_WINDOW_PACKETS: ${XAI_IDS_SOURCE_WINDOW_PACKETS:-10}
+      XAI_IDS_SOURCE_WINDOW_SECONDS: ${XAI_IDS_SOURCE_WINDOW_SECONDS:-2.0}
+      XAI_IDS_SCAN_DISTINCT_HOSTS: ${XAI_IDS_SCAN_DISTINCT_HOSTS:-5}
+      XAI_IDS_SCAN_DISTINCT_PORTS: ${XAI_IDS_SCAN_DISTINCT_PORTS:-10}
+      XAI_IDS_SCAN_WINDOW_SECONDS: ${XAI_IDS_SCAN_WINDOW_SECONDS:-2.0}
+      XAI_IDS_DEMO_HOSTS: ${XAI_IDS_DEMO_HOSTS:-}
+      XAI_IDS_OOD_THRESHOLD: ${XAI_IDS_OOD_THRESHOLD:-0.10}
+    expose:
+      - "8501"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
+  proxy:
+    image: caddy:2-alpine
+    environment:
+      XAI_IDS_DOMAIN: ${XAI_IDS_DOMAIN:-localhost}
+    ports:
+      - "${XAI_IDS_HTTPS_PORT:-8443}:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+      dashboard:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-check-certificate --quiet --output-document=- https://localhost/api/health >/dev/null"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+volumes:
+  caddy_data:
+  caddy_config:

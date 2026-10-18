@@ -1,0 +1,239 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+load_env_file() {
+    local env_file="$ROOT_DIR/.env"
+    [[ -f "$env_file" ]] || return 0
+    while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+        local line="${raw_line%$'\r'}"
+        [[ -z "${line//[[:space:]]/}" ]] && continue
+        [[ "$line" =~ ^[[:space:]]*# ]] && continue
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        line="${line#export }"
+        [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*(.*)$ ]] || continue
+        local key="${BASH_REMATCH[1]}"
+        local value="${BASH_REMATCH[2]}"
+        case "$key" in
+            XAI_IDS_DASHBOARD_PASSWORD_HASH|XAI_IDS_LIVE_CAPTURE_MODE|\
+            XAI_IDS_CAPTURE_INTERFACE|XAI_IDS_MONITOR_IP|XAI_IDS_CAPTURE_BPF|\
+            XAI_IDS_CAPTURE_ALLOWLIST|XAI_IDS_CAPTURE_DENYLIST|\
+            XAI_IDS_CAPTURE_BROADCAST_CIDRS|XAI_IDS_DROP_PUBLIC|\
+            XAI_IDS_DEMO_HOSTS|XAI_IDS_DEMO_HOSTS_ONLY|XAI_IDS_ATTACKER_IPS|\
+            XAI_IDS_OOD_THRESHOLD|XAI_IDS_SOURCE_IP_WINDOWS|\
+            XAI_IDS_SOURCE_WINDOW_PACKETS|XAI_IDS_SOURCE_WINDOW_SECONDS|\
+            XAI_IDS_SCAN_DISTINCT_HOSTS|XAI_IDS_SCAN_DISTINCT_PORTS|\
+            XAI_IDS_SCAN_WINDOW_SECONDS|XAI_IDS_CONFIDENCE_THRESHOLD) ;;
+            *) continue ;;
+        esac
+        [[ -v "$key" ]] && continue
+        value="${value#"${value%%[![:space:]]*}"}"
+        value="${value%"${value##*[![:space:]]}"}"
+        if [[ ${#value} -ge 2 ]]; then
+            if [[ "${value:0:1}" == '"' && "${value: -1}" == '"' ]]; then
+                value="${value:1:${#value}-2}"
+            elif [[ "${value:0:1}" == "'" && "${value: -1}" == "'" ]]; then
+                value="${value:1:${#value}-2}"
+            fi
+        fi
+        export "$key=$value"
+    done < "$env_file"
+}
+
+load_env_file
+
+INTERFACE="${INTERFACE:-${XAI_IDS_CAPTURE_INTERFACE:-${1:-wlp8s0}}}"
+MONITOR_IP="${XAI_IDS_MONITOR_IP:-}"
+DEMO_HOSTS="${XAI_IDS_DEMO_HOSTS:-}"
+ATTACKER_IPS="${XAI_IDS_ATTACKER_IPS:-}"
+DEMO_HOSTS_ONLY="${XAI_IDS_DEMO_HOSTS_ONLY:-false}"
+CAPTURE_ALLOWLIST="${XAI_IDS_CAPTURE_ALLOWLIST:-}"
+DROP_PUBLIC="${XAI_IDS_DROP_PUBLIC:-false}"
+OOD_THRESHOLD="${XAI_IDS_OOD_THRESHOLD:-0.10}"
+SOURCE_WINDOW_FLAG="${XAI_IDS_SOURCE_IP_WINDOWS:-false}"
+SOURCE_WINDOW_PACKETS="${XAI_IDS_SOURCE_WINDOW_PACKETS:-10}"
+SOURCE_WINDOW_SECONDS="${XAI_IDS_SOURCE_WINDOW_SECONDS:-2.0}"
+SCAN_HOSTS="${XAI_IDS_SCAN_DISTINCT_HOSTS:-5}"
+SCAN_PORTS="${XAI_IDS_SCAN_DISTINCT_PORTS:-10}"
+SCAN_WINDOW_SECONDS="${XAI_IDS_SCAN_WINDOW_SECONDS:-2.0}"
+CONFIDENCE_THRESHOLD="${XAI_IDS_CONFIDENCE_THRESHOLD:-0.70}"
+SKIP_CAPABILITY_CHECK="${XAI_IDS_SKIP_CAPABILITY_CHECK:-false}"
+LIVE_CAPTURE_MODE="${XAI_IDS_LIVE_CAPTURE_MODE:-false}"
+unset XAI_IDS_DASHBOARD_PASSWORD_HASH
+
+if ! ip link show dev "$INTERFACE" >/dev/null 2>&1; then
+    printf 'ERROR: capture interface %s does not exist.\n' "$INTERFACE" >&2
+    exit 1
+fi
+if ! ip link show dev "$INTERFACE" | grep -Eq 'state (UP|UNKNOWN)'; then
+    printf 'ERROR: interface %s is not up.\n' "$INTERFACE" >&2
+    exit 1
+fi
+
+IPV4_LINE="$(ip -4 -o addr show dev "$INTERFACE" 2>/dev/null | awk '{print $4}' | head -n 1)"
+if [[ -z "$IPV4_LINE" ]]; then
+    printf 'ERROR: no IPv4 address is assigned to %s.\n' "$INTERFACE" >&2
+    exit 1
+fi
+IPV4_ADDRESS="${IPV4_LINE%/*}"
+IPV4_SUBNET="${IPV4_LINE#*/}"
+
+printf 'Interface: %s\n' "$INTERFACE"
+printf 'IPv4: %s\n' "$IPV4_ADDRESS"
+printf 'Subnet: %s/%s\n' "$IPV4_ADDRESS" "$IPV4_SUBNET"
+
+if [[ -z "$MONITOR_IP" ]]; then
+    MONITOR_IP="$IPV4_ADDRESS"
+fi
+
+VENV_PYTHON="${XAI_IDS_PYTHON:-$ROOT_DIR/venv/bin/python}"
+if [[ ! -x "$VENV_PYTHON" ]]; then
+    VENV_PYTHON="$(readlink -f "$ROOT_DIR/venv/bin/python" 2>/dev/null || true)"
+fi
+if [[ -z "$VENV_PYTHON" || ! -x "$VENV_PYTHON" ]]; then
+    printf 'ERROR: project venv interpreter not found at %s.\n' "$ROOT_DIR/venv/bin/python" >&2
+    exit 1
+fi
+printf 'Interpreter used: %s\n' "$VENV_PYTHON"
+RESOLVED_VENV_PYTHON="$(readlink -f "$VENV_PYTHON")"
+
+CAPABILITY_OK=true
+if [[ "${SKIP_CAPABILITY_CHECK,,}" =~ ^(true|1|yes|on)$ ]]; then
+    printf 'Capability check: skipped by XAI_IDS_SKIP_CAPABILITY_CHECK.\n'
+else
+    if [[ $EUID -eq 0 ]]; then
+        printf 'Capability check: root user; cap_net_raw is allowed.\n'
+        printf 'Resolved capability path: %s\n' "$VENV_PYTHON"
+    else
+        if command -v getcap >/dev/null 2>&1; then
+            CAP_LINE="$(getcap "$RESOLVED_VENV_PYTHON" 2>/dev/null || true)"
+            if [[ -n "$CAP_LINE" ]]; then
+                CAP_PATH="${CAP_LINE%% *}"
+                printf 'Capability check: %s has cap_net_raw.\n' "$VENV_PYTHON"
+                printf 'Resolved capability path: %s\n' "$CAP_PATH"
+                if [[ "$CAP_PATH" != "$RESOLVED_VENV_PYTHON" ]]; then
+                    printf 'WARN: capability was found on %s rather than the resolved venv interpreter %s.\n' "$CAP_PATH" "$RESOLVED_VENV_PYTHON" >&2
+                    printf 'Cleanup: sudo setcap -r %s\n' "$CAP_PATH" >&2
+                elif [[ "$RESOLVED_VENV_PYTHON" != "$ROOT_DIR"/* ]]; then
+                    printf 'WARN: venv interpreter resolves outside the project to %s; capability applies to that shared interpreter.\n' "$RESOLVED_VENV_PYTHON" >&2
+                fi
+            else
+                printf 'ERROR: %s does not have cap_net_raw.\n' "$VENV_PYTHON" >&2
+                printf 'One-time fix: sudo setcap cap_net_raw,cap_net_admin=eip "%s"\n' "$VENV_PYTHON" >&2
+                CAPABILITY_OK=false
+            fi
+        else
+            printf 'ERROR: getcap is not installed, so capability cannot be verified.\n' >&2
+            printf 'One-time fix: sudo setcap cap_net_raw,cap_net_admin=eip "%s"\n' "$VENV_PYTHON" >&2
+            CAPABILITY_OK=false
+        fi
+    fi
+fi
+
+printf 'Demo hosts allowlist: %s\n' "${DEMO_HOSTS:-<none>}"
+printf 'Monitor IP: %s\n' "$MONITOR_IP"
+printf 'Live capture mode: %s\n' "$LIVE_CAPTURE_MODE"
+printf 'Demo hosts only: %s\n' "$DEMO_HOSTS_ONLY"
+printf 'Capture allowlist: %s\n' "${CAPTURE_ALLOWLIST:-<none>}"
+printf 'Drop public endpoints: %s\n' "$DROP_PUBLIC"
+printf 'OOD threshold: %s\n' "$OOD_THRESHOLD"
+printf 'Source-IP window enabled: %s\n' "$SOURCE_WINDOW_FLAG"
+printf 'Source-IP window packets: %s\n' "$SOURCE_WINDOW_PACKETS"
+printf 'Source-IP window seconds: %s\n' "$SOURCE_WINDOW_SECONDS"
+printf 'Scan heuristic distinct hosts: %s\n' "$SCAN_HOSTS"
+printf 'Scan heuristic distinct ports: %s\n' "$SCAN_PORTS"
+printf 'Scan heuristic window seconds: %s\n' "$SCAN_WINDOW_SECONDS"
+printf 'Confidence review threshold: %s\n' "$CONFIDENCE_THRESHOLD"
+
+printf 'WARN: On Wi‑Fi, the monitor only sees traffic addressed to itself, so host discovery fires only if the scan runs on the monitor laptop itself.\n'
+printf 'WARN: The port-scan rule works for attacker-to-monitor scans.\n'
+printf 'WARN: For host discovery, the allowlist must include the scanned subnet (for example 172.20.10.0/28).\n'
+
+DEMO_HOSTS="$DEMO_HOSTS" ATTACKER_IPS="$ATTACKER_IPS" \
+DEMO_HOSTS_ONLY="$DEMO_HOSTS_ONLY" MONITOR_IP="$MONITOR_IP" \
+    "$VENV_PYTHON" - <<'PY'
+import ipaddress
+import os
+import sys
+
+attacker_text = os.environ.get("ATTACKER_IPS", "").strip()
+attackers = [value.strip() for value in attacker_text.split(",") if value.strip()]
+if not os.environ.get("DEMO_HOSTS", "").strip() and os.environ.get("DEMO_HOSTS_ONLY", "").lower() in {"true", "1", "yes", "on"}:
+    print("ERROR: Demo hosts only is enabled but XAI_IDS_DEMO_HOSTS is empty.", file=sys.stderr)
+    raise SystemExit(1)
+
+try:
+    attacker_addresses = {ipaddress.ip_address(value) for value in attackers}
+    monitor = ipaddress.ip_address(os.environ["MONITOR_IP"])
+    demo_addresses = {
+        ipaddress.ip_address(value.strip())
+        for value in os.environ.get("DEMO_HOSTS", "").split(",")
+        if value.strip()
+    }
+except ValueError as exc:
+    print(f"ERROR: attacker and demo-host values must be single IP addresses, not CIDRs: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+
+expected = attacker_addresses | {monitor}
+demo_only = os.environ.get("DEMO_HOSTS_ONLY", "").lower() in {"true", "1", "yes", "on"}
+if (demo_addresses or attacker_addresses or demo_only) and demo_addresses != expected:
+    print(
+        "ERROR: XAI_IDS_DEMO_HOSTS must contain only the monitor IP and any "
+        "configured attacker IPs, as individual addresses.",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+PY
+
+if [[ "$CAPABILITY_OK" != true ]]; then
+    printf 'ERROR: live capture preflight cannot sniff without cap_net_raw.\n' >&2
+    exit 1
+fi
+
+"$VENV_PYTHON" - <<'PY'
+from __future__ import annotations
+import ipaddress
+import os
+
+try:
+    from scapy.all import sniff
+except Exception as exc:  # pragma: no cover
+    print(f'ERROR: Scapy is unavailable: {exc}', flush=True)
+    raise SystemExit(1)
+
+iface = os.environ.get('INTERFACE', 'wlp8s0')
+seen = {"packets": 0, "dropped": 0}
+
+def _predicate(packet):
+    seen['packets'] += 1
+    ip = packet.getlayer('IP')
+    if ip is None:
+        return None
+    src = str(ip.src)
+    dst = str(ip.dst)
+    if src.startswith('224.') or src.startswith('169.254.') or dst.startswith('224.') or dst.startswith('169.254.'):
+        seen['dropped'] += 1
+        return None
+    demo_hosts = [
+        ipaddress.ip_address(host.strip())
+        for host in os.environ.get('XAI_IDS_DEMO_HOSTS', '').split(',')
+        if host.strip()
+    ]
+    if demo_hosts:
+        if ipaddress.ip_address(src) not in demo_hosts and ipaddress.ip_address(dst) not in demo_hosts:
+            seen['dropped'] += 1
+            return None
+    return None
+
+try:
+    sniff(iface=iface, timeout=3, prn=_predicate, store=False)
+except Exception as exc:
+    print(f'ERROR: 3-second live sniff failed on {iface}: {exc}', flush=True)
+    raise SystemExit(1)
+
+print(f"Packets seen in 3s: {seen['packets']}")
+print(f"Packets dropped by multicast/link-local/demo-host filters: {seen['dropped']}")
+PY

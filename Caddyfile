@@ -1,0 +1,13 @@
+https://{$XAI_IDS_DOMAIN} {
+    tls internal
+
+    @api path /api/*
+    handle @api {
+        uri strip_prefix /api
+        reverse_proxy api:8000
+    }
+
+    handle {
+        reverse_proxy dashboard:8501
+    }
+}
