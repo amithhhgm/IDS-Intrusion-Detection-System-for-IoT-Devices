@@ -54,9 +54,18 @@ class JsonLogFormatter(logging.Formatter):
             "logger": record.name,
             "message": message,
         }
-        for key in ("event", "alert_id", "request_id"):
+        for key in (
+            "event",
+            "alert_id",
+            "request_id",
+            "exception_type",
+            "exception_message",
+            "packet_context",
+        ):
             value = getattr(record, key, None)
             if value is not None:
+                if key == "exception_message":
+                    value = _secret_pattern.sub(r"\1[REDACTED]", str(value))
                 payload[key] = value
         if record.exc_info:
             payload["exception"] = _secret_pattern.sub(

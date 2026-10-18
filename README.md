@@ -378,11 +378,20 @@ The prior Scapy warning text was
 `Socket <L2ListenSocket ...> failed with 'proto'. It was closed.` A packet
 callback exception could make Scapy close that socket. The callback now catches
 and skips a bad frame, logs the exception type/message and payload-free
-layer/address context once, and continues to later frames. `'proto'` alone does
-not identify the exception type or the frame that caused it, and does not prove
-truncation. Compare interface RX-counter deltas with Scapy callback counts
-during diagnosis; they may differ because of filtering, packet direction, and
-driver accounting.
+layer/address context once, and continues to later frames. A one-minute
+diagnostic reproduced the callback exception as `AttributeError: proto` on an
+IPv6 multicast UDP frame: IPv6's protocol field is `nh`, not IPv4's `proto`.
+IPv6 protocol extraction now uses the correct field. The final one-minute check
+had zero processing exceptions and zero socket-close warnings.
+
+Scapy also emits one startup warning per capture:
+`Unable to guess type (interface=... protocol=0x3 family=1)`. This is its
+fallback to the configured default link layer for `ETH_P_ALL`, not evidence of
+a truncated frame. In the one-minute check, the interface RX counter increased
+by 4,218 while Scapy counted 11,729 callback packets (7,511 more than RX).
+Those counters have different scopes—interface RX is ingress-only, while the
+packet socket can observe traffic in both directions—so this difference is not
+a packet-loss estimate. No Scapy package or socket-opening changes were needed.
 
 The live sidebar's **Capture diagnostics** expander is read-only and reports
 the same per-reason callback-visible packet counters, accepted packets, ARP

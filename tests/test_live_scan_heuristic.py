@@ -517,3 +517,21 @@ def test_packet_processing_exception_is_logged_and_later_frames_continue(
     assert error_records[0].exception_type == "KeyError"
     assert error_records[0].exception_message == "'proto'"
     assert "IP" in error_records[0].packet_context["layers"]
+
+
+def test_ipv6_udp_frame_is_converted_and_filtered_without_processing_error():
+    from scapy.all import Ether, IPv6, UDP
+    from dashboard.live_capture import packet_to_record
+
+    packet = (
+        Ether()
+        / IPv6(src="fe80::1", dst="ff02::fb", nh=17)
+        / UDP(sport=5353, dport=5353)
+    )
+    record = packet_to_record(packet)
+
+    assert record is not None
+    assert record.src == "fe80::1"
+    assert record.dst == "ff02::fb"
+    assert record.protocol == 17
+    assert record.header_length == 40

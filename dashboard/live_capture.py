@@ -189,10 +189,13 @@ def packet_to_record(packet: Any, timestamp: Optional[float] = None) -> Optional
     if ip is None:
         return None
     transport = packet.getlayer(TCP) or packet.getlayer(UDP)
-    protocol = int(ip.proto)
+    protocol = int(ip.nh if isinstance(ip, IPv6) else ip.proto)
     src_port = int(getattr(transport, "sport", 0))
     dst_port = int(getattr(transport, "dport", 0))
-    header_length = int(getattr(ip, "ihl", 5) or 5) * 4
+    header_length = (
+        40 if isinstance(ip, IPv6)
+        else int(getattr(ip, "ihl", 5) or 5) * 4
+    )
     flags: set[str] = set()
     if transport is not None and hasattr(transport, "flags"):
         flag_names = {"F": "fin", "S": "syn", "R": "rst", "P": "psh", "A": "ack", "U": "urg", "E": "ece", "C": "cwe"}

@@ -166,6 +166,37 @@ def test_json_logging_is_structured_rotating_and_redacts_secrets(tmp_path):
     assert (tmp_path / f"{name}.jsonl.1").exists()
 
 
+def test_json_logging_preserves_safe_packet_exception_context(tmp_path):
+    import json
+
+    from dashboard.production import configure_json_logging
+
+    logger = configure_json_logging(
+        tmp_path, logger_name="test-packet-context", max_bytes=4096, backup_count=1
+    )
+    logger.error(
+        "packet processing failed",
+        extra={
+            "event": "packet_processing_failed",
+            "exception_type": "KeyError",
+            "exception_message": "'proto'",
+            "packet_context": {
+                "layers": ["Ether", "IP"],
+                "IP": {"src": "192.0.2.10", "dst": "192.0.2.20"},
+            },
+        },
+    )
+    for handler in logger.handlers:
+        handler.flush()
+
+    record = json.loads(
+        (tmp_path / "test-packet-context.jsonl").read_text().strip()
+    )
+    assert record["exception_type"] == "KeyError"
+    assert record["exception_message"] == "'proto'"
+    assert record["packet_context"]["layers"] == ["Ether", "IP"]
+
+
 def test_source_rate_limit_is_sliding_window_and_bounded():
     from collections import OrderedDict
 
