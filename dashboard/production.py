@@ -41,6 +41,22 @@ ALERT_EXPORT_FIELDS = (
     "target_ips",
     "targets_truncated",
     "protected_target_ip",
+    "evidence_strength_ratio",
+    "evidence_band",
+    "observed_count",
+    "threshold",
+    "window_seconds",
+    "rate_per_second",
+    "first_seen",
+    "last_seen",
+    "protocol_mix",
+    "scanned_range",
+    "port_sample",
+    "mitre_attack",
+    "correlation_id",
+    "recommended_next_step",
+    "explanation",
+    "repeat_count",
 )
 
 
@@ -187,6 +203,7 @@ def export_alerts(database_path: Path, export_format: str) -> str:
             {
                 **alert,
                 "target_ips": json.dumps(alert.get("target_ips") or []),
+                "port_sample": json.dumps(alert.get("port_sample") or []),
             }
             for alert in alerts
         )

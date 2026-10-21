@@ -61,6 +61,14 @@ from dashboard.production import (
     configure_json_logging,
     export_alerts,
     make_alert_id,
+from dashboard.rule_alerts import (
+    add_evidence_fields,
+    correlate_rule_alert,
+    group_alerts_for_display,
+    non_technical_rule_summary,
+    rule_target_details,
+    rule_severity,
+)
     persist_alert,
     publish_capture_status,
 )
@@ -418,8 +426,34 @@ def get_severity(label: int, confidence: float) -> str:
         return "High"
         "protected_target_ip": rule.get("protected_target_ip"),
     if confidence >= 0.60:
+        "observed_count": count,
+        "distinct_count": count,
+        "threshold": threshold,
+        "window_seconds": float(rule.get("window_seconds", LIVE_SCAN_WINDOW_SECONDS)),
+        "rate_per_second": float(
+            rule.get(
+                "rate_per_second",
+                count / float(rule.get("window_seconds", LIVE_SCAN_WINDOW_SECONDS)),
+            )
+        ),
         return "Medium"
     return "Low"
+        "protected_target_ip": rule.get("protected_target_ip"),
+        "scanned_range": rule.get("scanned_range"),
+        "port_sample": rule.get("port_sample", []),
+        "protocol_mix": rule.get("protocol_mix", "Unknown"),
+        "explanation": explanation,
+        "repeat_count": 1,
+        "cooldown_seconds": LIVE_SCAN_WINDOW_SECONDS,
+        "mitre_attack": (
+            "T1046 Network Service Discovery"
+            if is_port_scan
+            else "T1018 Remote System Discovery"
+        ),
+        "recommended_next_step": (
+            "Check whether this device is authorized; consider isolating it at the router. "
+            "This is advisory only; the IDS does not block automatically."
+        ),
 
 
 def is_low_confidence_alert(alert: dict) -> bool:
@@ -430,6 +464,39 @@ def is_low_confidence_alert(alert: dict) -> bool:
     )
 
 def _protected_target_for_alert(alert: dict, protected_hosts: tuple) -> Optional[str]:
+    add_evidence_fields(alert)
+    alert["severity"] = rule_severity(alert["evidence_band"])
+    return alert
+
+
+def _protected_target_for_alert(alert: dict, protected_hosts: tuple) -> Optional[str]:
+    endpoints = (alert.get("source_ip"), alert.get("dest_ip"))
+    for endpoint in endpoints:
+        if endpoint:
+            try:
+                address = ipaddress.ip_address(str(endpoint))
+            except ValueError:
+                continue
+            for network in protected_hosts:
+                if address.version == network.version and address in network:
+                    return str(address)
+    if protected_hosts:
+        return str(protected_hosts[0].network_address)
+    return None
+
+
+def _add_protected_target_explanation(alert: dict, protected_hosts: tuple) -> None:
+    target = alert.get("protected_target_ip") or _protected_target_for_alert(
+        alert, protected_hosts
+    )
+    if not target:
+        return
+    alert["protected_target_ip"] = target
+    if alert.get("rule_alert"):
+        return
+    explanation = alert.get("llm_summary") or ""
+    if f"target: {target}" not in explanation:
+        alert["llm_summary"] = f"{explanation.rstrip()} target: {target}".strip()
     endpoints = (alert.get("source_ip"), alert.get("dest_ip"))
     for endpoint in endpoints:
         if endpoint:
@@ -499,8 +566,18 @@ def make_review_summary(summary: str) -> str:
 
 def make_rule_alert(rule: dict) -> dict:
     """Adapt a packet heuristic event to the dashboard alert contract."""
-    return {
-        "timestamp": datetime.fromtimestamp(rule["timestamp"]).strftime("%H:%M:%S.%f")[:12],
+    explanation = rule["explanation"]
+    timestamp = float(rule["timestamp"])
+    first_seen = float(rule.get("first_seen", timestamp))
+    last_seen = float(rule.get("last_seen", timestamp))
+    is_port_scan = "port scan" in str(rule["alert_type"]).lower()
+    count = int(rule.get("observed_count", rule.get("distinct_count", 0)))
+    threshold = int(rule.get("threshold", LIVE_SCAN_DISTINCT_PORTS if is_port_scan else LIVE_SCAN_DISTINCT_HOSTS))
+    alert = {
+        "timestamp": datetime.fromtimestamp(timestamp).strftime("%H:%M:%S.%f")[:12],
+        "timestamp_epoch": timestamp,
+        "first_seen": datetime.fromtimestamp(first_seen).strftime("%H:%M:%S.%f")[:12],
+        "last_seen": datetime.fromtimestamp(last_seen).strftime("%H:%M:%S.%f")[:12],
         "source_ip": rule["source_ip"],
         "dest_ip": rule["dest_ip"],
         "label": -2,
@@ -520,7 +597,7 @@ def make_rule_alert(rule: dict) -> dict:
         "features": None,
         "shap_result": None,
         "lime_result": None,
-        "llm_summary": rule["explanation"],
+        "llm_summary": explanation,
     }
 
 
@@ -563,6 +640,189 @@ def render_sidebar():
             or interface_ip
             or ""
         )
+def _rule_title(alert: dict) -> str:
+    alert_type = str(alert.get("class_name", "Rule alert"))
+    if "ARP sweep" in alert_type:
+        return "host discovery (ARP sweep)"
+    if "host discovery" in alert_type.lower():
+        return "host discovery"
+    if "port scan" in alert_type.lower():
+        return "port scan"
+    return alert_type
+
+
+def _render_rule_evidence(alert: dict, key: str) -> None:
+    count = int(alert.get("observed_count") or alert.get("distinct_count") or 0)
+    threshold = int(alert.get("threshold") or 1)
+    window = float(alert.get("window_seconds") or LIVE_SCAN_WINDOW_SECONDS)
+    ratio = float(alert.get("evidence_strength_ratio") or count / threshold)
+    rate = float(alert.get("rate_per_second") or count / window)
+    with st.container(horizontal=True):
+        st.metric("Observed / threshold", f"{count} / {threshold}", f"{ratio:.1f}x")
+        st.metric("Window", f"{window:g} s")
+        st.metric("Rate", f"{rate:.1f} per second")
+    st.caption("Evidence strength is rule-based evidence, not an ML confidence.")
+    figure = go.Figure(
+        go.Bar(
+            x=[count, threshold],
+            y=["Observed", "Threshold"],
+            orientation="h",
+            marker_color=[RED, TEAL],
+            text=[str(count), str(threshold)],
+            textposition="auto",
+        )
+    )
+    figure.update_layout(
+        title="Observed evidence vs rule threshold",
+        height=145,
+        margin=dict(l=0, r=0, t=35, b=0),
+        paper_bgcolor="white",
+        xaxis_title="Count",
+    )
+    st.plotly_chart(figure, width="stretch", key=f"rule-evidence-{key}")
+    st.write(f"**Protocol mix:** {alert.get('protocol_mix') or 'Unknown'}")
+    st.write(
+        f"**First packet:** {alert.get('first_seen') or alert.get('timestamp', 'Unknown')}  "
+        f"**Last packet:** {alert.get('last_seen') or alert.get('timestamp', 'Unknown')}"
+    )
+    for detail in rule_target_details(alert):
+        st.write(detail)
+    st.write(f"**MITRE ATT&CK:** {alert.get('mitre_attack', 'Not mapped')}")
+    st.write(
+        f"**Recommended next step:** "
+        f"{alert.get('recommended_next_step', 'Review the source device; no automatic blocking.')}"
+    )
+    if alert.get("target_ips"):
+        targets = ", ".join(alert["target_ips"])
+        suffix = " (list capped at 20)" if alert.get("targets_truncated") else ""
+        with st.expander("Show counted targets"):
+            st.caption(f"{targets}{suffix}")
+
+
+def _render_rule_group(group: dict, index: int, view: str) -> None:
+    members = group["alerts"]
+    latest = members[-1]
+    severity = latest.get("severity", "Review")
+    color = SEVERITY_COLOUR.get(severity, BLUE)
+    if group["kind"] == "incident":
+        sequence = " then ".join(_rule_title(member) for member in members)
+        heading = f"Reconnaissance sequence from {latest['source_ip']}: {sequence}"
+    else:
+        heading = (
+            f"{_rule_title(latest)} — {latest['source_ip']} → {latest['dest_ip']}"
+        )
+    with st.container(border=True):
+        st.markdown(f"**{heading}**")
+        st.caption(
+            f"{latest.get('timestamp', '')} · Severity: {severity} · "
+            f"Evidence strength: {latest.get('evidence_band', 'Unknown')} "
+            f"({latest.get('evidence_strength_ratio', 0.0):.1f}x threshold)"
+        )
+        first_seen = members[0].get("first_seen") or members[0].get("timestamp")
+        last_seen = latest.get("last_seen") or latest.get("timestamp")
+        st.caption(
+            f"First seen: {first_seen} · Last seen: {last_seen} · "
+            f"Repeat count: {len(members)}"
+        )
+        if group["kind"] == "incident":
+            for member in members:
+                st.write(
+                    f"- {member.get('timestamp', 'Unknown')}: "
+                    f"{_rule_title(member)} — {member.get('observed_count', 0)} "
+                    f"observations ({member.get('evidence_band', 'Unknown')})"
+                )
+        if view == "Non-Technical":
+            st.write(non_technical_rule_summary(latest))
+            st.caption(f"MITRE ATT&CK: {latest.get('mitre_attack', 'Not mapped')}")
+            st.caption(
+                latest.get(
+                    "recommended_next_step",
+                    "Review whether the device is authorized; no automatic blocking.",
+                )
+            )
+        with st.expander("Details"):
+            if group["kind"] == "incident":
+                for member_index, member in enumerate(members):
+                    st.markdown(
+                        f"**{member.get('timestamp', 'Unknown')} — "
+                        f"{_rule_title(member)}**"
+                    )
+                    _render_rule_evidence(member, f"{index}-{member_index}")
+            else:
+                _render_rule_evidence(latest, f"{index}")
+
+
+def _render_ml_alert(alert: dict, index: int, view: str) -> None:
+    label = alert["label"]
+    severity = (
+        alert["severity"]
+        if alert.get("needs_review") or label < 0
+        else get_severity(label, alert.get("confidence", 0.0))
+    )
+    confidence = alert.get("confidence")
+    confidence_display = f"{confidence:.1%}" if confidence is not None else "N/A"
+    name = alert["class_name"]
+    if view == "Non-Technical":
+        if label == 0:
+            return
+        with st.container(border=True):
+            st.markdown(
+                f"**{alert.get('timestamp', '')} · {severity} · {name}**"
+            )
+            st.write(alert.get("llm_summary") or "Generating explanation...")
+        return
+
+    with st.container(border=True):
+        st.markdown(
+            f"**{alert.get('timestamp', '')} · {name} · "
+            f"{alert['source_ip']} → {alert['dest_ip']} · "
+            f"Confidence: {confidence_display}**"
+        )
+        with st.expander("Details"):
+            st.write(f"**Severity:** {severity}")
+            st.write(f"**Source IP:** `{alert['source_ip']}`")
+            if alert.get("ood_score") is not None:
+                st.write(f"**OOD score:** {alert['ood_score']:.1%}")
+                if alert.get("ood_features"):
+                    st.caption(
+                        "Outside training p01-p99: "
+                        + ", ".join(alert["ood_features"])
+                    )
+            if alert.get("shap_result") and alert["shap_result"].get("top_features"):
+                top = alert["shap_result"]["top_features"][:5]
+                figure = go.Figure(go.Bar(
+                    x=[feature["shap_value"] for feature in top],
+                    y=[feature["name"] for feature in top],
+                    orientation="h",
+                    marker_color=[
+                        RED if feature["shap_value"] > 0 else TEAL
+                        for feature in top
+                    ],
+                ))
+                figure.update_layout(
+                    title="SHAP Local Attribution",
+                    height=200,
+                    margin=dict(l=0, r=0, t=30, b=0),
+                    paper_bgcolor="white",
+                )
+                st.plotly_chart(
+                    figure,
+                    width="stretch",
+                    key=f"alert-shap-{index}-{alert['timestamp']}",
+                )
+            if alert.get("raw_features") is not None:
+                st.dataframe(
+                    pd.DataFrame({
+                        "Feature": FEATURE_NAMES,
+                        "Raw value": alert["raw_features"],
+                    }),
+                    hide_index=True,
+                    height=280,
+                )
+            if alert.get("llm_summary"):
+                st.write(alert["llm_summary"])
+
+
         ood_threshold = LIVE_OOD_THRESHOLD
         source_ip_windows = LIVE_CAPTURE_SOURCE_IP_WINDOWS
         source_window_packets = LIVE_SOURCE_WINDOW_PACKETS
@@ -674,126 +934,12 @@ def render_alert_stream(alerts: list, view: str):
         st.info(make_empty_alert_message(alerts))
         return
 
-    for alert_index, alert in enumerate(reversed(visible_alerts[-20:])):
-        label    = alert["label"]
-        sev      = (
-            alert["severity"]
-            if alert.get("needs_review") or label < 0
-            else get_severity(label, alert.get("confidence", 0.0))
-        )
-        needs_review = is_low_confidence_alert(alert)
-        col      = SEVERITY_COLOUR.get(sev, BLUE)
-        css_cls  = f"alert-{'review' if needs_review else 'critical' if sev=='Critical' else 'high' if sev=='High' else 'normal'}"
-        alert_name = alert["class_name"]
-        if needs_review and not alert.get("impossible_label") and not alert.get("rule_alert"):
-            alert_name = f"Needs review: {alert_name}"
-        confidence = alert.get("confidence")
-        confidence_display = f"{confidence:.1%}" if confidence is not None else "N/A"
-        source_markers = [
-            marker for marker in (alert.get("alert_source"), alert.get("traffic_label"))
-            if marker
-        ]
-        source_label = f"{' | '.join(source_markers)} | " if source_markers else ""
-
-        if view == "Technical":
-            with st.expander(
-                f"🕐 {alert['timestamp']} | "
-                f"{source_label}"
-                f"{'⚠️' if label > 0 or alert.get('rule_alert') else 'ℹ️' if label < 0 else '✅'} {alert_name} | "
-                f"{alert['source_ip']} → {alert['dest_ip']} | "
-                f"Conf: {confidence_display}",
-                expanded=(label > 0 and alert.get("llm_summary") is not None)
-            ):
-                c1, c2 = st.columns(2)
-                with c1:
-                    st.markdown(f"**Severity:** "
-                                f"<span class='badge' style='background:{col}'>{sev}</span>",
-                                unsafe_allow_html=True)
-                if alert.get("protected_target_ip"):
-                    st.caption(
-                        f"Protected target: `{alert['protected_target_ip']}`"
-                    )
-                    st.markdown(f"**Attack type:** {alert_name}")
-                    st.markdown(f"**Confidence:** {confidence_display}")
-                    st.markdown(f"**Source IP:** `{alert['source_ip']}`")
-                    if alert.get("rule_alert"):
-                        st.caption("Rule-based heuristic; not a trained detector.")
-                    if needs_review:
-                        st.warning(alert.get(
-                            "needs_review_reason",
-                            f"Low confidence: below the {LOW_CONFIDENCE_THRESHOLD:.0%} "
-                            "review threshold.",
-                        ))
-
-                with c2:
-                    # SHAP mini bar chart
-                    if alert.get("shap_result") and alert["shap_result"].get("top_features"):
-                        top = alert["shap_result"]["top_features"][:5]
-                        fig = go.Figure(go.Bar(
-                            x=[f["shap_value"] for f in top],
-                            y=[f["name"] for f in top],
-                            orientation="h",
-                            marker_color=[RED if v > 0 else TEAL
-                                          for v in [f["shap_value"] for f in top]],
-                        ))
-                        fig.update_layout(
-                            title="SHAP Local Attribution",
-                            height=200, margin=dict(l=0, r=0, t=30, b=0),
-                            paper_bgcolor="white",
-                        )
-                        st.plotly_chart(
-                            fig,
-                            width="stretch",
-                            key=f"alert-shap-{alert_index}-{alert['timestamp']}",
-                        )
-
-                if alert.get("ood_score") is not None:
-                    st.markdown(f"**OOD score:** {alert['ood_score']:.1%}")
-                    if alert.get("ood_features"):
-                        st.caption(
-                            "Outside training p01-p99: "
-                            + ", ".join(alert["ood_features"])
-                        )
-                if alert.get("raw_features") is not None:
-                    with st.expander("Raw flow features before scaling"):
-                        st.dataframe(
-                            pd.DataFrame({
-                                "Feature": FEATURE_NAMES,
-                                "Raw value": alert["raw_features"],
-                            }),
-                            hide_index=True,
-                            height=280,
-                        )
-
-                if alert.get("llm_summary"):
-                    explanation_title = (
-                        "Rule explanation" if alert.get("rule_alert") else "AI Explanation"
-                    )
-                    st.markdown(
-                        f"<div class='llm-box'>"
-                        f"<b>{explanation_title}:</b><br>{alert['llm_summary']}"
-                        f"</div>",
-                        unsafe_allow_html=True
-                    )
-                if alert.get("rule_alert") and alert.get("target_ips"):
-                    target_list = ", ".join(alert["target_ips"])
-                    suffix = " (capped)" if alert.get("targets_truncated") else ""
-                    st.caption(f"Counted target IPs{suffix}: {target_list}")
+    display_groups = group_alerts_for_display(visible_alerts)[-20:]
+    for index, group in enumerate(reversed(display_groups)):
+        if group["alerts"][0].get("rule_alert"):
+            _render_rule_group(group, index, view)
         else:
-            # Non-Technical View: Only severity badge + LLM summary
-            if label != 0:
-                llm = alert.get("llm_summary", "Generating explanation...")
-                st.markdown(
-                    f"<div class='metric-card {css_cls}'>"
-                    f"<b>🕐 {alert['timestamp']}</b> — "
-                    f"<span class='badge' style='background:{col}'>{sev}</span> "
-                    f"{source_label}"
-                    f"{alert_name}<br>"
-                    f"<small style='color:#666'>From: {alert['source_ip']}</small><br><br>"
-                    f"{llm}"
-                    f"</div>",
-                    unsafe_allow_html=True
-                )
+            _render_ml_alert(group["alerts"][0], index, view)
 
 
 def render_global_shap():
@@ -1156,6 +1302,13 @@ def main():
                 LIVE_SCAN_DISTINCT_HOSTS, LIVE_SCAN_DISTINCT_PORTS,
                 LIVE_SCAN_WINDOW_SECONDS, LIVE_CAPTURE_PROMISCUOUS,
                 LIVE_SOURCE_ALERT_RATE_LIMIT,
+            if alert.get("rule_alert"):
+                related_alerts = correlate_rule_alert(
+                    alert,
+                    st.session_state["alerts"],
+                )
+                for related_alert in related_alerts:
+                    persist_alert(related_alert, ROOT / "logs" / "alerts.sqlite")
                 LIVE_SOURCE_ALERT_WINDOW_SECONDS,
             )
             capture = st.session_state.get("live_capture")

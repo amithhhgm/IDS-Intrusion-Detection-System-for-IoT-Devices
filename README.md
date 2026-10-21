@@ -671,6 +671,25 @@ except `NET_RAW` for the dashboard, and mounts model artifacts read-only.
 Neither option is enabled automatically by the launcher.
 
 ### Troubleshooting
+- Rule alerts report **evidence strength**, not probability or model
+  confidence: observed rule count divided by its unchanged threshold, with
+  counts per second and the detection window. Bands are Weak below 2x,
+  Moderate from 2x to below 5x, Strong from 5x through 20x, and Very strong
+  above 20x. Rule-alert severity is Review for Weak/Moderate, High for Strong,
+  and Critical for Very strong evidence only when a second rule from the same
+  sender corroborates it within 60 seconds. A rule alert never recommends
+  automatic blocking.
+- ARP-sweep evidence names the scanned capture-allowlist range and the
+  protected monitor separately. Port-scan evidence names the protected target
+  and a sample of probed ports. Rule alerts include protocol and packet-time
+  evidence, MITRE ATT&CK references (T1018 for remote system discovery and
+  T1046 for network service discovery), and an advisory next step. These are
+  contextual mappings, not proof of intent.
+- Different rule alerts from one sender within five minutes are correlated
+  into one live reconnaissance incident card; the individual events remain
+  separate in alert storage and exports. Repeated near-duplicate events are
+  presented with first/last-seen times and a repeat count. Correlation and
+  presentation do not change rule detection thresholds.
 
 - **Missing or mismatched artifact:** restore the trusted model/scaler/OOD files
   or rebuild them from the official training data; verify checksums before

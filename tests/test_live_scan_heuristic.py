@@ -343,8 +343,10 @@ def test_dashboard_rule_alert_is_separate_from_model_alert():
     assert alert["features"] is None
     assert "ood_score" not in alert
     assert "No block recommendation" in alert["llm_summary"]
-    assert "target: 172.20.10.2" in alert["llm_summary"]
+    assert "target: 172.20.10.2" not in alert["llm_summary"]
     assert alert["protected_target_ip"] == "172.20.10.2"
+    assert alert["confidence"] is None
+    assert alert["observed_count"] == 0
 
 
 def test_arp_who_has_sweep_triggers_after_six_distinct_targets():

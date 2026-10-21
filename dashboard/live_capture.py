@@ -434,6 +434,15 @@ class ScanHeuristic:
             alert_type = None
             destination = "multiple hosts"
             count = len(hosts)
+            threshold = self.distinct_hosts
+            ports_sample: list[int] = []
+            if count >= self.distinct_hosts:
+                relevant_packets = [
+                    item for item in packets
+                    if item.dst in hosts and self._is_local_destination(item.dst)
+                ]
+            else:
+                relevant_packets = []
             if count >= self.distinct_hosts:
                 alert_type = "Possible host discovery (rule-based)"
             else:
@@ -444,6 +453,16 @@ class ScanHeuristic:
                     alert_type = "Possible port scan (rule-based)"
                     destination = scanned_host
                     count = len(host_ports)
+                    threshold = self.distinct_ports
+                    relevant_packets = [
+                        item for item in packets
+                        if item.dst == destination
+                        and item.dst_port in host_ports
+                        and item.protocol in (6, 17)
+                    ]
+                    ports_sample = list(dict.fromkeys(
+                        item.dst_port for item in relevant_packets
+                    ))[:10]
 
             last_alert = self._last_alert.get(packet.src)
             if alert_type is None or (
@@ -456,7 +475,7 @@ class ScanHeuristic:
             self._last_alert.move_to_end(packet.src)
             protocols = sorted({
                 self.PROTOCOL_NAMES.get(item.protocol, f"IP protocol {item.protocol}")
-                for item in packets
+                for item in relevant_packets
             })
             protocol_mix = ", ".join(protocols)
             target_ips = (
@@ -492,17 +511,36 @@ class ScanHeuristic:
             )
             if protected_target is not None:
                 explanation += f" target: {protected_target}."
+            first_seen = min(item.timestamp for item in relevant_packets)
+            last_seen = max(item.timestamp for item in relevant_packets)
             return {
                 "timestamp": packet.timestamp,
+                "first_seen": first_seen,
+                "last_seen": last_seen,
                 "source_ip": packet.src,
                 "dest_ip": destination,
                 "alert_type": alert_type,
                 "distinct_count": count,
+                "observed_count": count,
+                "threshold": threshold,
                 "target_ips": target_ips,
                 "targets_truncated": targets_truncated,
                 "protected_target_ip": protected_target,
                 "window_seconds": self.window_seconds,
+                "rate_per_second": count / self.window_seconds,
                 "protocol_mix": protocol_mix,
+                "port_sample": ports_sample,
+                "scanned_range": next(
+                    (
+                        str(network)
+                        for network in self.allowed_networks
+                        if any(
+                            ipaddress.ip_address(target) in network
+                            for target in hosts
+                        )
+                    ),
+                    str(self.allowed_networks[0]) if self.allowed_networks else None,
+                ),
                 "explanation": explanation,
             }
 
@@ -537,7 +575,14 @@ class ScanHeuristic:
             for network in self.protected_hosts
         )
 
-    def process_arp_request(self, sender_ip: str, sender_mac: str, target_ip: str, timestamp: float) -> Optional[dict]:
+    def process_arp_request(
+        self,
+        sender_ip: str,
+        sender_mac: str,
+        target_ip: str,
+        timestamp: float,
+        protected_target_ip: Optional[str] = None,
+    ) -> Optional[dict]:
         """Detect an ARP who-has sweep from a sender over a sliding window."""
         with self._lock:
             cutoff = timestamp - self.window_seconds
@@ -567,26 +612,44 @@ class ScanHeuristic:
                 "No block recommendation."
             )
             target_ips = sorted(distinct_targets)[:20]
-            protected_target = next(
+            protected_target = protected_target_ip or next(
                 (
                     target for target in distinct_targets
                     if self._is_protected_destination(target)
                 ),
                 None,
             )
-            if protected_target is not None:
-                explanation += f" target: {protected_target}."
+            scanned_range = next(
+                (
+                    str(network)
+                    for network in self.allowed_networks
+                    if any(
+                        ipaddress.ip_address(target) in network
+                        for target in distinct_targets
+                    )
+                ),
+                str(self.allowed_networks[0]) if self.allowed_networks else None,
+            )
+            first_seen = min(event_time for event_time, _ in targets)
+            last_seen = max(event_time for event_time, _ in targets)
             return {
                 "timestamp": timestamp,
+                "first_seen": first_seen,
+                "last_seen": last_seen,
                 "source_ip": sender_ip,
                 "dest_ip": sender_mac,
                 "alert_type": "Possible host discovery (rule-based, ARP sweep)",
                 "distinct_count": len(distinct_targets),
+                "observed_count": len(distinct_targets),
+                "threshold": self.distinct_hosts,
                 "target_ips": target_ips,
                 "targets_truncated": len(distinct_targets) > len(target_ips),
                 "protected_target_ip": protected_target,
                 "window_seconds": self.window_seconds,
+                "rate_per_second": len(distinct_targets) / self.window_seconds,
                 "protocol_mix": "ARP",
+                "port_sample": [],
+                "scanned_range": scanned_range,
                 "explanation": explanation,
             }
 
@@ -855,7 +918,15 @@ class LivePacketCapture:
             if arp_info is not None:
                 sender_ip, sender_mac, target_ip, timestamp = arp_info
                 rule_alert = self.scan_heuristic.process_arp_request(
-                    sender_ip, sender_mac, target_ip, timestamp
+                    sender_ip,
+                    sender_mac,
+                    target_ip,
+                    timestamp,
+                    protected_target_ip=(
+                        self.protected_target_ips[0]
+                        if self.protected_target_ips
+                        else None
+                    ),
                 )
                 if rule_alert is not None:
                     self._queue_rule_alert(rule_alert)
