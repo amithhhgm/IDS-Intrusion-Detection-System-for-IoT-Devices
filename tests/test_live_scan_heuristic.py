@@ -536,6 +536,31 @@ def test_capture_correlates_arp_sweep_then_port_scan_from_same_sender():
     assert alerts[1]["correlated_alert_ids"] == [alerts[0]["alert_id"]]
 
 
+def test_rule_alert_has_capture_timing_and_session_metadata():
+    capture = LivePacketCapture(interface="lo", session_id="session-123")
+    capture.started_at = 10.0
+    capture.first_packet_at = 10.5
+    capture._queue_rule_alert(
+        {
+            "timestamp": 11.0,
+            "source_ip": "172.20.10.4",
+            "dest_ip": "172.20.10.2",
+            "alert_type": "Possible port scan (rule-based)",
+            "observed_count": 10,
+            "threshold": 10,
+            "window_seconds": 2.0,
+        }
+    )
+
+    alert = capture.poll_rule_alerts()[0]
+    assert alert["session_id"] == "session-123"
+    assert alert["capture_started_at"]
+    assert alert["first_packet_captured_at"]
+    assert alert["first_rule_threshold_at"]
+    assert alert["rule_threshold_crossed_at"]
+    assert alert["rule_alert_queued_at"]
+
+
 def test_ip_host_discovery_ignores_public_destinations():
     from scapy.all import Ether, IP, TCP
 

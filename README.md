@@ -303,6 +303,11 @@ Within Streamlit, browser sessions share one capture and rule detector for the
 selected interface. A non-blocking OS-level interface lock makes a second
 process refuse capture on that interface with a clear status error.
 
+Live capture records a process session ID and separate capture-start,
+first-packet, threshold-crossing, queue, and alert-recorded timestamps on rule
+alerts and exports. The rule queue is polled once per second so display latency
+can be distinguished from packet-capture and rule-window timing.
+
 The live stream shows only model attack predictions at or above the existing
 70% confidence threshold that pass the live semantic checks, plus **Rule | Live**
 heuristic alerts. Normal predictions are not alerts. Low-confidence, OOD/Unknown,

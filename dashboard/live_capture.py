@@ -21,6 +21,7 @@ import tempfile
 import uuid
 from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Callable, Optional
 
 import numpy as np
@@ -868,6 +869,7 @@ class LivePacketCapture:
         local_addresses: tuple[str, ...] = (),
         outbound_flow_ttl_seconds: float = DEFAULT_OUTBOUND_FLOW_TTL_SECONDS,
         max_outbound_flows: int = DEFAULT_MAX_OUTBOUND_FLOWS,
+        session_id: Optional[str] = None,
         lock_directory: Optional[str] = None,
         restart_backoff_seconds: float = 1.0,
         max_restart_backoff_seconds: float = 30.0,
@@ -881,6 +883,9 @@ class LivePacketCapture:
         self.max_restart_backoff_seconds = max_restart_backoff_seconds
         self.restart_count = 0
         self.started_at: Optional[float] = None
+        self.first_packet_at: Optional[float] = None
+        self.first_rule_threshold_at: Optional[float] = None
+        self.last_rule_alert_queued_at: Optional[float] = None
         self.last_packet_time: Optional[float] = None
         self.assembler = (
             SourceIPWindowAssembler(source_window_packets, source_window_seconds)
@@ -915,6 +920,7 @@ class LivePacketCapture:
         self.attacker_ips = frozenset(
             str(ipaddress.ip_address(str(value))) for value in attacker_ips
         )
+        self.session_id = session_id or uuid.uuid4().hex
         self.local_addresses = frozenset(
             str(ipaddress.ip_address(str(value))) for value in local_addresses
         )
@@ -987,6 +993,14 @@ class LivePacketCapture:
         self.running = True
         self.started_at = time.time()
         self.error = None
+        logger.info(
+            "capture started",
+            extra={
+                "event": "capture_started",
+                "interface": self.interface,
+                "capture_started_at": self._format_timestamp(self.started_at),
+            },
+        )
         self._thread = threading.Thread(target=self._capture_loop, daemon=True)
         self._thread.start()
 
@@ -1055,8 +1069,24 @@ class LivePacketCapture:
             self._interface_lock.release()
 
     def _on_packet(self, packet: Any) -> None:
+        packet_timestamp = float(getattr(packet, "time", time.time()))
+        first_packet = False
         with self._lock:
             self.metrics["packets_captured"] += 1
+            if self.first_packet_at is None:
+                self.first_packet_at = packet_timestamp
+                first_packet = True
+        if first_packet:
+            logger.info(
+                "first packet captured",
+                extra={
+                    "event": "first_packet_captured",
+                    "interface": self.interface,
+                    "first_packet_captured_at": self._format_timestamp(
+                        packet_timestamp
+                    ),
+                },
+            )
 
         from scapy.layers.l2 import ARP
 
@@ -1335,10 +1365,30 @@ class LivePacketCapture:
     def _queue_rule_alert(self, alert: dict) -> None:
         alert.setdefault("alert_id", uuid.uuid4().hex)
         alert["rule_alert"] = True
+        alert["session_id"] = self.session_id
         alert["class_name"] = alert.get("alert_type", "Rule alert")
         alert["timestamp_epoch"] = alert.get("timestamp")
         add_evidence_fields(alert)
         alert["severity"] = rule_severity(alert["evidence_band"])
+        threshold_timestamp = float(alert.get("timestamp") or time.time())
+        if self.first_rule_threshold_at is None:
+            self.first_rule_threshold_at = threshold_timestamp
+        queued_at = time.time()
+        alert.update(
+            {
+                "capture_started_at": self._format_timestamp(self.started_at),
+                "first_packet_captured_at": self._format_timestamp(
+                    self.first_packet_at
+                ),
+                "first_rule_threshold_at": self._format_timestamp(
+                    self.first_rule_threshold_at
+                ),
+                "rule_threshold_crossed_at": self._format_timestamp(
+                    threshold_timestamp
+                ),
+                "rule_alert_queued_at": self._format_timestamp(queued_at),
+            }
+        )
         with self._lock:
             timestamp = float(alert.get("timestamp") or time.time())
             cutoff = timestamp - 5 * 60
@@ -1361,6 +1411,27 @@ class LivePacketCapture:
                 self.metrics["rule_alerts_dropped_queue"] += 1
             self.rule_alerts.append(alert)
             self.metrics["rule_alerts_raised"] += 1
+            self.last_rule_alert_queued_at = queued_at
+        logger.info(
+            "rule alert queued",
+            extra={
+                "event": "rule_alert_queued",
+                "alert_id": alert["alert_id"],
+                "interface": self.interface,
+                "source_ip": alert.get("source_ip"),
+                "alert_type": alert.get("alert_type"),
+                "rule_threshold_crossed_at": alert["rule_threshold_crossed_at"],
+                "rule_alert_queued_at": alert["rule_alert_queued_at"],
+            },
+        )
+
+    @staticmethod
+    def _format_timestamp(timestamp: Optional[float]) -> Optional[str]:
+        if timestamp is None:
+            return None
+        return datetime.fromtimestamp(timestamp).astimezone().isoformat(
+            timespec="milliseconds"
+        )
 
 
 def detect_interface() -> str:

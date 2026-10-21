@@ -444,6 +444,12 @@ def make_rule_alert(rule: dict) -> dict:
         "source_ip": rule["source_ip"],
         "source_mac": rule.get("source_mac"),
         "dest_ip": rule["dest_ip"],
+        "session_id": rule.get("session_id"),
+        "capture_started_at": rule.get("capture_started_at"),
+        "first_packet_captured_at": rule.get("first_packet_captured_at"),
+        "first_rule_threshold_at": rule.get("first_rule_threshold_at"),
+        "rule_threshold_crossed_at": rule.get("rule_threshold_crossed_at"),
+        "rule_alert_queued_at": rule.get("rule_alert_queued_at"),
         "label": -2,
         "class_name": rule["alert_type"],
         "confidence": None,
@@ -620,6 +626,17 @@ def render_sidebar():
                         for source, count in capture.arp_requests_by_source.items()
                         if source in capture.attacker_ips
                     },
+                    "session_id": capture.session_id,
+                    "capture_started_at": capture._format_timestamp(capture.started_at),
+                    "first_packet_captured_at": capture._format_timestamp(
+                        capture.first_packet_at
+                    ),
+                    "first_rule_threshold_at": capture._format_timestamp(
+                        capture.first_rule_threshold_at
+                    ),
+                    "last_rule_alert_queued_at": capture._format_timestamp(
+                        capture.last_rule_alert_queued_at
+                    ),
                 })
 
         return (
@@ -1087,7 +1104,7 @@ def main():
     render_alert_exports()
     st.markdown("---")
 
-    @st.fragment(run_every=refresh)
+    @st.fragment(run_every=1)
     def dashboard_fragment():
         lgbm = st.session_state["lgbm"]
         shap_exp = st.session_state["shap_exp"]
@@ -1227,6 +1244,7 @@ def main():
                     protected_targets=protected_targets,
                     attacker_ips=attacker_ips,
                     local_addresses=(interface_ip,) if interface_ip else (),
+                    session_id=st.session_state["capture_session_id"],
                 )
                 shared_capture.arp_allowlist = allowlist
                 shared_capture.arp_denylist = denylist
@@ -1362,6 +1380,9 @@ def main():
             if alert.get("live_capture") and rate_limit_ml_alert(
                 alert, recent_source_alerts
             ):
+                alert["alert_recorded_at"] = datetime.now().astimezone().isoformat(
+                    timespec="milliseconds"
+                )
                 alert["withheld_reason"] = (
                     "per-source ML alert rate limit exceeded"
                 )
@@ -1385,10 +1406,25 @@ def main():
                 st.session_state["n_ood"] += 1
             if alert["label"] > 0 and not alert.get("needs_review"):
                 st.session_state["n_detected"] += 1
+            alert["alert_recorded_at"] = datetime.now().astimezone().isoformat(
+                timespec="milliseconds"
+            )
             persist_alert(alert, ROOT / "logs" / "alerts.sqlite")
             logger.info(
                 "alert recorded",
-                extra={"event": "alert_recorded", "alert_id": alert["alert_id"]},
+                extra={
+                    "event": "alert_recorded",
+                    "alert_id": alert["alert_id"],
+                    "session_id": alert.get("session_id"),
+                    "capture_started_at": alert.get("capture_started_at"),
+                    "first_packet_captured_at": alert.get("first_packet_captured_at"),
+                    "first_rule_threshold_at": alert.get("first_rule_threshold_at"),
+                    "rule_threshold_crossed_at": alert.get(
+                        "rule_threshold_crossed_at"
+                    ),
+                    "rule_alert_queued_at": alert.get("rule_alert_queued_at"),
+                    "alert_recorded_at": alert["alert_recorded_at"],
+                },
             )
         active_capture = st.session_state.get("live_capture")
         if active_capture is not None:
