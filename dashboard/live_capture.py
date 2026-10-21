@@ -30,6 +30,8 @@ MAX_CAPTURE_QUEUE = 2_048
 MAX_RULE_ALERT_QUEUE = 1_024
 MAX_TRACKED_SCAN_SOURCES = 4_096
 MAX_PACKETS_PER_SOURCE_WINDOW = 4_096
+DEFAULT_OUTBOUND_FLOW_TTL_SECONDS = 60.0
+DEFAULT_MAX_OUTBOUND_FLOWS = 4_096
 
 
 @dataclass
@@ -168,6 +170,85 @@ class Flow:
         return np.nan_to_num(np.array([values[name] for name in FEATURE_NAMES], dtype=np.float32))
 
 
+class OutboundFlowTracker:
+    """Bounded recent-flow table used to distinguish replies from probes."""
+
+    def __init__(
+        self,
+        ttl_seconds: float = DEFAULT_OUTBOUND_FLOW_TTL_SECONDS,
+        max_entries: int = DEFAULT_MAX_OUTBOUND_FLOWS,
+    ):
+        if ttl_seconds <= 0 or max_entries < 1:
+            raise ValueError("outbound-flow TTL and capacity must be positive")
+        self.ttl_seconds = ttl_seconds
+        self.max_entries = max_entries
+        self._flows: OrderedDict[tuple[int, int, str, int], float] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def record_outbound(
+        self,
+        packet: PacketRecord,
+        local_addresses: frozenset[str],
+    ) -> None:
+        if (
+            packet.protocol not in (6, 17)
+            or packet.src not in local_addresses
+            or packet.src_port <= 0
+            or packet.dst_port <= 0
+        ):
+            return
+        key = (packet.protocol, packet.src_port, packet.dst, packet.dst_port)
+        with self._lock:
+            self._prune_locked(packet.timestamp)
+            self._flows[key] = packet.timestamp
+            self._flows.move_to_end(key)
+            while len(self._flows) > self.max_entries:
+                self._flows.popitem(last=False)
+
+    def matches_reply(
+        self,
+        packet: PacketRecord,
+        local_addresses: frozenset[str],
+    ) -> bool:
+        if (
+            packet.protocol not in (6, 17)
+            or packet.dst not in local_addresses
+            or packet.src_port <= 0
+            or packet.dst_port <= 0
+        ):
+            return False
+        if packet.protocol == 6 and not (
+            "ack" in packet.flags or "rst" in packet.flags
+        ):
+            return False
+        reverse_key = (
+            packet.protocol,
+            packet.dst_port,
+            packet.src,
+            packet.src_port,
+        )
+        with self._lock:
+            self._prune_locked(packet.timestamp)
+            return reverse_key in self._flows
+
+    def matches_outbound_record(self, packet: PacketRecord) -> bool:
+        """Check a reconstructed ICMP error against its embedded outbound flow."""
+        if packet.protocol not in (6, 17) or packet.src_port <= 0 or packet.dst_port <= 0:
+            return False
+        key = (packet.protocol, packet.src_port, packet.dst, packet.dst_port)
+        with self._lock:
+            self._prune_locked(packet.timestamp)
+            return key in self._flows
+
+    def _prune_locked(self, now: float) -> None:
+        expired = [
+            key for key, timestamp in self._flows.items()
+            if now - timestamp > self.ttl_seconds
+        ]
+        for key in expired:
+            self._flows.pop(key, None)
+
+
 def _stat(values: np.ndarray, operation) -> float:
     return float(operation(values)) if len(values) else 0.0
 
@@ -241,16 +322,28 @@ def _icmp_unreachable_scan_record(
     protocol = int(getattr(embedded_ip, "proto", 0) or 0)
     if protocol not in (6, 17):
         return None
+    flags: set[str] = {"icmp_unreachable"}
+    if protocol == 6:
+        flag_names = {
+            "F": "fin", "S": "syn", "R": "rst", "P": "psh",
+            "A": "ack", "U": "urg", "E": "ece", "C": "cwe",
+        }
+        flags.update(
+            name
+            for token, name in flag_names.items()
+            if token in str(getattr(embedded_transport, "flags", ""))
+        )
     return PacketRecord(
         timestamp=float(getattr(packet, "time", time.time())),
         length=len(packet),
         payload_length=0,
         src=str(outer_ip.dst),
         dst=str(embedded_ip.dst),
-        src_port=0,
+        src_port=int(getattr(embedded_transport, "sport", 0) or 0),
         dst_port=int(getattr(embedded_transport, "dport", 0) or 0),
         protocol=protocol,
         header_length=20,
+        flags=flags,
     )
 
 
@@ -426,6 +519,7 @@ class ScanHeuristic:
                 if (
                     item.protocol in (6, 17)
                     and item.dst_port > 0
+                    and self._is_scan_probe(item)
                     and self._is_local_destination(item.dst)
                     and self._is_protected_destination(item.dst)
                 ):
@@ -575,6 +669,16 @@ class ScanHeuristic:
             for network in self.protected_hosts
         )
 
+    @staticmethod
+    def _is_scan_probe(packet: PacketRecord) -> bool:
+        if packet.protocol == 17:
+            return True
+        if packet.protocol != 6:
+            return False
+        if "icmp_unreachable" in packet.flags:
+            return "syn" in packet.flags and "ack" not in packet.flags
+        return "syn" in packet.flags and "ack" not in packet.flags
+
     def process_arp_request(
         self,
         sender_ip: str,
@@ -718,6 +822,9 @@ class LivePacketCapture:
         scan_allowlist: tuple = (),
         protected_targets: Optional[tuple] = None,
         attacker_ips: tuple = (),
+        local_addresses: tuple[str, ...] = (),
+        outbound_flow_ttl_seconds: float = DEFAULT_OUTBOUND_FLOW_TTL_SECONDS,
+        max_outbound_flows: int = DEFAULT_MAX_OUTBOUND_FLOWS,
         restart_backoff_seconds: float = 1.0,
         max_restart_backoff_seconds: float = 30.0,
     ):
@@ -763,6 +870,13 @@ class LivePacketCapture:
         )
         self.attacker_ips = frozenset(
             str(ipaddress.ip_address(str(value))) for value in attacker_ips
+        )
+        self.local_addresses = frozenset(
+            str(ipaddress.ip_address(str(value))) for value in local_addresses
+        )
+        self.outbound_flows = OutboundFlowTracker(
+            ttl_seconds=outbound_flow_ttl_seconds,
+            max_entries=max_outbound_flows,
         )
         self.target_visibility_counts = {
             target: 0 for target in self.protected_target_ips
@@ -942,6 +1056,8 @@ class LivePacketCapture:
         with self._lock:
             self.last_packet_time = record.timestamp
             self._count_target_visibility_locked(record.src, record.dst)
+        self.outbound_flows.record_outbound(record, self.local_addresses)
+        is_reply = self.outbound_flows.matches_reply(record, self.local_addresses)
         if not self._address_pair_allowed(
             record.src,
             record.dst,
@@ -952,7 +1068,12 @@ class LivePacketCapture:
         icmp_scan_record = _icmp_unreachable_scan_record(
             packet, self.protected_target_ips
         )
-        rule_alert = self.scan_heuristic.process(icmp_scan_record or record)
+        scan_record = icmp_scan_record or record
+        is_reply = is_reply or (
+            icmp_scan_record is not None
+            and self.outbound_flows.matches_outbound_record(icmp_scan_record)
+        )
+        rule_alert = None if is_reply else self.scan_heuristic.process(scan_record)
         if rule_alert is not None:
             self._queue_rule_alert(rule_alert)
         queued = self.assembler.add_packet(record)

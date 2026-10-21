@@ -23,6 +23,7 @@ def packet(timestamp, source, destination, port=0, protocol=1):
         dst_port=port,
         protocol=protocol,
         header_length=20,
+        flags={"syn"} if protocol == 6 else set(),
     )
 
 
@@ -151,6 +152,133 @@ def test_port_scan_targets_any_of_multiple_iot_devices():
 
     assert emitted is not None
     assert emitted["protected_target_ip"] == "172.20.10.5"
+
+
+def _capture_for_port_flag_tests(**kwargs):
+    return LivePacketCapture(
+        interface="lo",
+        scan_distinct_hosts=20,
+        scan_distinct_ports=10,
+        scan_window_seconds=2.0,
+        scan_allowlist=LAN_ALLOWLIST,
+        protected_targets=("172.20.10.2",),
+        local_addresses=("172.20.10.2",),
+        **kwargs,
+    )
+
+
+def test_udp_replies_to_recent_monitor_queries_do_not_count_as_port_probes():
+    from scapy.all import Ether, IP, UDP
+
+    capture = _capture_for_port_flag_tests()
+    for index in range(10):
+        local_port = 41000 + index
+        remote_port = (53, 443)[index % 2]
+        query = Ether() / IP(src="172.20.10.2", dst="172.20.10.1") / UDP(
+            sport=local_port, dport=remote_port
+        )
+        query.time = index * 0.05
+        capture._on_packet(query)
+
+        reply = Ether() / IP(src="172.20.10.1", dst="172.20.10.2") / UDP(
+            sport=remote_port, dport=local_port
+        )
+        reply.time = index * 0.05 + 0.01
+        capture._on_packet(reply)
+
+    assert capture.poll_rule_alerts() == []
+
+
+def test_unmatched_udp_packets_to_ten_distinct_ports_trigger_port_scan():
+    from scapy.all import Ether, IP, UDP
+
+    capture = _capture_for_port_flag_tests()
+    for index in range(10):
+        packet = Ether() / IP(src="172.20.10.1", dst="172.20.10.2") / UDP(
+            sport=30000 + index, dport=41000 + index
+        )
+        packet.time = index * 0.1
+        capture._on_packet(packet)
+
+    alerts = capture.poll_rule_alerts()
+    assert len(alerts) == 1
+    assert alerts[0]["distinct_count"] == 10
+    assert alerts[0]["protocol_mix"] == "UDP"
+
+
+def test_tcp_syn_scan_counts_probes_but_not_synack_or_rst_replies():
+    from scapy.all import Ether, IP, TCP
+
+    scan_capture = _capture_for_port_flag_tests()
+    for index in range(10):
+        packet = Ether() / IP(src="172.20.10.4", dst="172.20.10.2") / TCP(
+            sport=50000, dport=1000 + index, flags="S"
+        )
+        packet.time = index * 0.1
+        scan_capture._on_packet(packet)
+    scan_alerts = scan_capture.poll_rule_alerts()
+    assert len(scan_alerts) == 1
+    assert scan_alerts[0]["distinct_count"] == 10
+
+    for reply_flags in ("SA", "R"):
+        reply_capture = _capture_for_port_flag_tests()
+        for index in range(10):
+            local_port = 42000 + index
+            outbound = Ether() / IP(
+                src="172.20.10.2", dst="172.20.10.4"
+            ) / TCP(sport=local_port, dport=443, flags="S")
+            outbound.time = index * 0.1
+            reply_capture._on_packet(outbound)
+            reply = Ether() / IP(
+                src="172.20.10.4", dst="172.20.10.2"
+            ) / TCP(sport=443, dport=local_port, flags=reply_flags)
+            reply.time = index * 0.1 + 0.01
+            reply_capture._on_packet(reply)
+        assert reply_capture.poll_rule_alerts() == []
+
+
+def test_outbound_flow_tracker_is_bounded_expires_and_is_deterministic():
+    from scapy.all import Ether, IP, UDP
+
+    from dashboard.live_capture import OutboundFlowTracker
+
+    tracker = OutboundFlowTracker(ttl_seconds=60, max_entries=2)
+    local_addresses = frozenset({"172.20.10.2"})
+    outbound = [
+        packet(index, "172.20.10.2", "172.20.10.1", 53 + index, protocol=17)
+        for index in range(3)
+    ]
+    for item in outbound:
+        tracker.record_outbound(item, local_addresses)
+    assert len(tracker._flows) == 2
+
+    reply = PacketRecord(
+        timestamp=3,
+        length=60,
+        payload_length=0,
+        src="172.20.10.1",
+        dst="172.20.10.2",
+        src_port=55,
+        dst_port=40000,
+        protocol=17,
+        header_length=20,
+    )
+    assert tracker.matches_reply(reply, local_addresses)
+    reply.timestamp = 64
+    assert not tracker.matches_reply(reply, local_addresses)
+    assert len(tracker._flows) == 0
+
+    results = []
+    for _ in range(2):
+        capture = _capture_for_port_flag_tests()
+        for index in range(10):
+            item = Ether() / IP(
+                src="172.20.10.4", dst="172.20.10.2"
+            ) / UDP(sport=50000, dport=43000 + index)
+            item.time = index * 0.1
+            capture._on_packet(item)
+        results.append(capture.poll_rule_alerts()[0]["distinct_count"])
+    assert results == [10, 10]
 
 
 def test_monitor_ip_as_fallback_protected_target_keeps_port_scan_detection():

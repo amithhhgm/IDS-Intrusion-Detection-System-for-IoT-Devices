@@ -290,6 +290,15 @@ and CSV exports retain the counted targets (up to 20 addresses in the alert
 target list). These are heuristics, not a trained detector, and do not
 recommend blocking.
 
+Port-scan evidence counts UDP probes that do not match a recent outbound
+monitor flow and TCP SYN packets without ACK. TCP ACK/RST/SYN-ACK responses and
+UDP responses matching the reverse of an outbound flow are excluded. The
+capture keeps only the protocol/local-port/remote-IP/remote-port tuple, in a
+bounded least-recently-used table with a 60-second default TTL; callers can
+configure the TTL and maximum entries on `LivePacketCapture`. This prevents
+ordinary replies to the monitor's own requests from being presented as scans,
+without changing the port threshold or its two-second window.
+
 The live stream shows only model attack predictions at or above the existing
 70% confidence threshold that pass the live semantic checks, plus **Rule | Live**
 heuristic alerts. Normal predictions are not alerts. Low-confidence, OOD/Unknown,
