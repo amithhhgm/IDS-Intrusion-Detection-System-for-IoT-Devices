@@ -299,6 +299,10 @@ configure the TTL and maximum entries on `LivePacketCapture`. This prevents
 ordinary replies to the monitor's own requests from being presented as scans,
 without changing the port threshold or its two-second window.
 
+Within Streamlit, browser sessions share one capture and rule detector for the
+selected interface. A non-blocking OS-level interface lock makes a second
+process refuse capture on that interface with a clear status error.
+
 The live stream shows only model attack predictions at or above the existing
 70% confidence threshold that pass the live semantic checks, plus **Rule | Live**
 heuristic alerts. Normal predictions are not alerts. Low-confidence, OOD/Unknown,

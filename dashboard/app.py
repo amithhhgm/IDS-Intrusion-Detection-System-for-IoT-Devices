@@ -12,9 +12,6 @@ import logging
 import os
 import ipaddress
 import subprocess
-import re
-import hashlib
-import hmac
 from collections import OrderedDict, deque
 from numbers import Real
 import numpy as np
@@ -46,8 +43,8 @@ from config import (
     LIVE_OOD_THRESHOLD, LIVE_SOURCE_WINDOW_PACKETS, LIVE_SOURCE_WINDOW_SECONDS,
     LIVE_SCAN_DISTINCT_HOSTS, LIVE_SCAN_DISTINCT_PORTS, LIVE_SCAN_WINDOW_SECONDS,
     LIVE_SOURCE_ALERT_RATE_LIMIT, LIVE_SOURCE_ALERT_WINDOW_SECONDS,
-    LIVE_IOT_DEVICE_IPS, LIVE_MONITOR_IP,
     LIVE_CAPTURE_STALL_SECONDS,
+    LIVE_IOT_DEVICE_IPS, LIVE_MONITOR_IP,
     MODEL_DIR, RESULT_DIR, LABEL_MAP, N_CLASSES,
 )
 from data.schema import FEATURE_NAMES
@@ -61,6 +58,9 @@ from dashboard.production import (
     configure_json_logging,
     export_alerts,
     make_alert_id,
+    persist_alert,
+    publish_capture_status,
+)
 from dashboard.rule_alerts import (
     add_evidence_fields,
     correlate_rule_alert,
@@ -69,24 +69,11 @@ from dashboard.rule_alerts import (
     rule_target_details,
     rule_severity,
 )
-    persist_alert,
-    publish_capture_status,
-)
 logger = logging.getLogger("dashboard")
 LOW_CONFIDENCE_THRESHOLD = float(os.getenv("XAI_IDS_CONFIDENCE_THRESHOLD", "0.70"))
 WITHHELD_FLOWS_METRIC_LABEL = (
     "N flows withheld (out-of-distribution or low confidence)"
 )
-WEAK_DASHBOARD_PASSWORD_DIGESTS = {
-    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8",
-    "8c6976e5b5410415bde908bd4dee15dfb167a9c873fc4bb8a81f6f2ab448a918",
-    "240be518fabd2724ddb6f04eeb1da5967448d7e831c08c8fa822809f74c720a9",
-    "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b",
-    "66cd9688a2ae068244ea01e70f0e230f5623b7fa4cdecb65070a09ec06452262",
-}
-
-
 def should_hide_noisy_alert(alert: dict) -> bool:
     """Hide noisy model review/OOD findings while keeping rule alerts visible."""
     if alert.get("rule_alert"):
@@ -130,6 +117,17 @@ def on_demo_mode_change() -> None:
 
 
 def on_live_mode_change() -> None:
+    if st.session_state["live_mode"]:
+        st.session_state["demo_mode"] = False
+
+
+def append_withheld_alert_log(alert: dict) -> None:
+    """Persist withheld-flow metadata to a capped JSONL audit log without payloads."""
+    if not alert:
+        return
+    append_withheld_audit(alert, ROOT / "logs" / "withheld_flows.jsonl")
+
+
 def interface_ipv4_settings(interface: str) -> tuple[Optional[str], Optional[ipaddress.IPv4Network]]:
     """Resolve the current interface IPv4 address and subnet without static configuration."""
     try:
@@ -154,17 +152,6 @@ def interface_ipv4_settings(interface: str) -> tuple[Optional[str], Optional[ipa
             if isinstance(configured_interface, ipaddress.IPv4Interface):
                 return str(configured_interface.ip), configured_interface.network
     return None, None
-
-
-    if st.session_state["live_mode"]:
-        st.session_state["demo_mode"] = False
-
-
-def append_withheld_alert_log(alert: dict) -> None:
-    """Persist withheld-flow metadata to a capped JSONL audit log without payloads."""
-    if not alert:
-        return
-    append_withheld_audit(alert, ROOT / "logs" / "withheld_flows.jsonl")
 
 
 def dedupe_ml_alert(
@@ -232,60 +219,6 @@ def rate_limit_ml_alert(
     return False
 
 
-def verify_dashboard_password(password: str, configured_hash: Optional[str]) -> bool:
-    """Compare a dashboard password against a SHA-256 hash without logging secrets."""
-    if not configured_hash:
-        return False
-    if hashlib.sha256(password.strip().encode("utf-8")).hexdigest() in WEAK_DASHBOARD_PASSWORD_DIGESTS:
-        return False
-    candidate = hashlib.sha256(password.encode("utf-8")).hexdigest()
-    return hmac.compare_digest(candidate, configured_hash)
-
-
-def validate_dashboard_password_configuration(configured_hash: Optional[str]) -> None:
-    if not configured_hash:
-        raise ValueError("Dashboard authentication is not configured.")
-    if re.fullmatch(r"[0-9a-fA-F]{64}", configured_hash) is None:
-        raise ValueError("Dashboard password hash must be a 64-character SHA-256 hex digest.")
-    if configured_hash.lower() in WEAK_DASHBOARD_PASSWORD_DIGESTS:
-        raise ValueError("A weak or default dashboard password hash is not allowed.")
-
-
-def login_attempts_locked_out(failures: list[float], now: Optional[float] = None) -> bool:
-    current_time = time.time() if now is None else now
-    failures[:] = [timestamp for timestamp in failures if current_time - timestamp < 300]
-    return len(failures) >= 5
-
-
-def require_dashboard_login() -> bool:
-    """Gate the dashboard with a per-session password login and basic lockout protection."""
-    if st.session_state.get("authenticated", False):
-        return True
-
-    configured_hash = os.getenv("XAI_IDS_DASHBOARD_PASSWORD_HASH")
-    st.title("XAI-IDS dashboard login")
-    if not configured_hash:
-        st.error("Dashboard authentication is not configured.")
-        return False
-
-    failures = st.session_state.setdefault("login_failures", [])
-    if login_attempts_locked_out(failures):
-        st.error("Too many failed login attempts. Please wait 5 minutes before retrying.")
-        return False
-
-    with st.form("dashboard_login"):
-        password = st.text_input("Password", type="password")
-        submitted = st.form_submit_button("Sign in", type="primary")
-    if submitted:
-        if verify_dashboard_password(password, configured_hash):
-            st.session_state["authenticated"] = True
-            failures.clear()
-            st.rerun()
-        failures.append(time.time())
-        st.error("Invalid credentials or weak password.")
-    return False
-
-
 def format_metric(value, spec=".4f", placeholder="N/A"):
     """Format numeric dashboard values without applying numeric specs to placeholders."""
     if isinstance(value, Real) and not isinstance(value, bool):
@@ -342,7 +275,6 @@ def inject_css():
 def init_state():
     defaults = {
         "alerts":        [],
-        "authenticated": False,
         "model_loaded":  False,
         "lgbm":          None,
         "shap_exp":      None,
@@ -353,6 +285,7 @@ def init_state():
         "ood_guard":     None,
         "live_capture":  None,
         "live_capture_config": None,
+        "capture_session_id": make_alert_id(),
         "global_shap":   None,
         "n_processed":   0,
         "n_detected":    0,
@@ -365,6 +298,28 @@ def init_state():
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
+
+
+def ensure_models_loaded():
+    """Load models on demand, after live capture has had a chance to start."""
+    if not st.session_state["model_loaded"]:
+        with st.spinner("Loading models..."):
+            lgbm, shap_exp, onnx_engine, llm_exp, scaler, ood_guard = load_models()
+            st.session_state.update({
+                "lgbm": lgbm,
+                "shap_exp": shap_exp,
+                "onnx_engine": onnx_engine,
+                "llm_exp": llm_exp,
+                "scaler": scaler,
+                "ood_guard": ood_guard,
+                "model_loaded": True,
+            })
+        st.success("Models loaded ✓")
+    return (
+        st.session_state["lgbm"],
+        st.session_state["shap_exp"],
+        st.session_state["llm_exp"],
+    )
 
 
 @st.cache_resource
@@ -407,10 +362,6 @@ def load_models():
         ood_guard = None
 
     return lgbm if loaded else None, shap_exp, onnx_engine, llm_exp, scaler, ood_guard
-    explanation = rule["explanation"]
-    protected_target = rule.get("protected_target_ip")
-    if protected_target and f"target: {protected_target}" not in explanation:
-        explanation = f"{explanation.rstrip()} target: {protected_target}"
 
 
 def get_severity(label: int, confidence: float) -> str:
@@ -424,8 +375,81 @@ def get_severity(label: int, confidence: float) -> str:
         return "Critical"
     if confidence >= 0.80:
         return "High"
-        "protected_target_ip": rule.get("protected_target_ip"),
     if confidence >= 0.60:
+        return "Medium"
+    return "Low"
+
+
+def is_low_confidence_alert(alert: dict) -> bool:
+    """Derive review state from the prediction, never from stale display metadata."""
+    return bool(alert.get("needs_review")) or (
+        alert.get("label", 0) > 0
+        and alert.get("confidence", 0.0) < LOW_CONFIDENCE_THRESHOLD
+    )
+
+
+def generate_demo_alert() -> dict:
+    """Generate a synthetic demo alert when no live stream is available."""
+    import random
+    attack_labels = [1, 2, 8, 11, 15, 20, 24, 0, 0, 0]  # weighted toward normal
+    label = random.choice(attack_labels)
+    confidence = random.uniform(0.75, 0.99) if label > 0 else random.uniform(0.88, 0.99)
+    x_demo = np.random.rand(78).astype(np.float32)
+    # Simulate realistic values
+    x_demo[0]  = np.random.exponential(0.3)   # flow_duration
+    x_demo[14] = np.random.exponential(0.5)   # flow_packets_per_sec
+    x_demo[21] = np.random.uniform(0, 1)      # syn_flag_count (high for DDoS)
+
+    return {
+        "timestamp":   datetime.now().strftime("%H:%M:%S.%f")[:12],
+        "source_ip":   f"192.168.{random.randint(1,10)}.{random.randint(2,254)}",
+        "dest_ip":     f"10.0.0.{random.randint(1,50)}",
+        "label":       label,
+        "class_name":  LABEL_MAP.get(label, "Unknown"),
+        "confidence":  round(confidence, 4),
+        "severity":    get_severity(label, confidence),
+        "features":    x_demo,
+        "shap_result": None,
+        "lime_result": None,
+        "llm_summary": None,
+    }
+
+
+def make_review_summary(summary: str) -> str:
+    """Replace firm blocking advice when the prediction is below the review threshold."""
+    recommendation = "Recommended action:"
+    explanation = summary.split(recommendation, 1)[0].rstrip(" .")
+    return (
+        f"Low confidence ({LOW_CONFIDENCE_THRESHOLD:.0%} threshold): needs review before "
+        f"action. {explanation}. Recommended action: review the traffic and corroborate "
+        "with additional signals; do not block based on this alert alone."
+    )
+
+
+def make_rule_alert(rule: dict) -> dict:
+    """Adapt a packet heuristic event to the dashboard alert contract."""
+    explanation = rule["explanation"]
+    timestamp = float(rule["timestamp"])
+    first_seen = float(rule.get("first_seen", timestamp))
+    last_seen = float(rule.get("last_seen", timestamp))
+    is_port_scan = "port scan" in str(rule["alert_type"]).lower()
+    count = int(rule.get("observed_count", rule.get("distinct_count", 0)))
+    threshold = int(rule.get("threshold", LIVE_SCAN_DISTINCT_PORTS if is_port_scan else LIVE_SCAN_DISTINCT_HOSTS))
+    alert = {
+        "alert_id": rule.get("alert_id") or make_alert_id(),
+        "timestamp": datetime.fromtimestamp(timestamp).strftime("%H:%M:%S.%f")[:12],
+        "timestamp_epoch": timestamp,
+        "first_seen": datetime.fromtimestamp(first_seen).strftime("%H:%M:%S.%f")[:12],
+        "last_seen": datetime.fromtimestamp(last_seen).strftime("%H:%M:%S.%f")[:12],
+        "source_ip": rule["source_ip"],
+        "dest_ip": rule["dest_ip"],
+        "label": -2,
+        "class_name": rule["alert_type"],
+        "confidence": None,
+        "severity": "Review",
+        "traffic_label": "Live",
+        "alert_source": "Rule",
+        "rule_alert": True,
         "observed_count": count,
         "distinct_count": count,
         "threshold": threshold,
@@ -436,8 +460,8 @@ def get_severity(label: int, confidence: float) -> str:
                 count / float(rule.get("window_seconds", LIVE_SCAN_WINDOW_SECONDS)),
             )
         ),
-        return "Medium"
-    return "Low"
+        "target_ips": rule.get("target_ips", []),
+        "targets_truncated": rule.get("targets_truncated", False),
         "protected_target_ip": rule.get("protected_target_ip"),
         "scanned_range": rule.get("scanned_range"),
         "port_sample": rule.get("port_sample", []),
@@ -454,16 +478,16 @@ def get_severity(label: int, confidence: float) -> str:
             "Check whether this device is authorized; consider isolating it at the router. "
             "This is advisory only; the IDS does not block automatically."
         ),
-
-
-def is_low_confidence_alert(alert: dict) -> bool:
-    """Derive review state from the prediction, never from stale display metadata."""
-    return bool(alert.get("needs_review")) or (
-        alert.get("label", 0) > 0
-        and alert.get("confidence", 0.0) < LOW_CONFIDENCE_THRESHOLD
-    )
-
-def _protected_target_for_alert(alert: dict, protected_hosts: tuple) -> Optional[str]:
+        "needs_review": True,
+        "needs_review_reason": (
+            "A rule-based scan heuristic threshold was reached. Verify the traffic; "
+            "this is not a trained detector and does not recommend blocking."
+        ),
+        "features": None,
+        "shap_result": None,
+        "lime_result": None,
+        "llm_summary": explanation,
+    }
     add_evidence_fields(alert)
     alert["severity"] = rule_severity(alert["evidence_band"])
     return alert
@@ -497,108 +521,6 @@ def _add_protected_target_explanation(alert: dict, protected_hosts: tuple) -> No
     explanation = alert.get("llm_summary") or ""
     if f"target: {target}" not in explanation:
         alert["llm_summary"] = f"{explanation.rstrip()} target: {target}".strip()
-    endpoints = (alert.get("source_ip"), alert.get("dest_ip"))
-    for endpoint in endpoints:
-        if endpoint:
-            try:
-                address = ipaddress.ip_address(str(endpoint))
-            except ValueError:
-                continue
-            for network in protected_hosts:
-                if address.version == network.version and address in network:
-                    return str(address)
-    if protected_hosts:
-        return str(protected_hosts[0].network_address)
-    return None
-
-
-def _add_protected_target_explanation(alert: dict, protected_hosts: tuple) -> None:
-    target = alert.get("protected_target_ip") or _protected_target_for_alert(
-        alert, protected_hosts
-    )
-    if not target:
-        return
-    alert["protected_target_ip"] = target
-    explanation = alert.get("llm_summary") or ""
-    if f"target: {target}" not in explanation:
-        alert["llm_summary"] = f"{explanation.rstrip()} target: {target}".strip()
-
-
-
-def generate_demo_alert() -> dict:
-    """Generate a synthetic demo alert when no live stream is available."""
-    import random
-    attack_labels = [1, 2, 8, 11, 15, 20, 24, 0, 0, 0]  # weighted toward normal
-    label = random.choice(attack_labels)
-    confidence = random.uniform(0.75, 0.99) if label > 0 else random.uniform(0.88, 0.99)
-    x_demo = np.random.rand(78).astype(np.float32)
-    # Simulate realistic values
-    x_demo[0]  = np.random.exponential(0.3)   # flow_duration
-    x_demo[14] = np.random.exponential(0.5)   # flow_packets_per_sec
-    x_demo[21] = np.random.uniform(0, 1)      # syn_flag_count (high for DDoS)
-
-    return {
-        "timestamp":   datetime.now().strftime("%H:%M:%S.%f")[:12],
-        "source_ip":   f"192.168.{random.randint(1,10)}.{random.randint(2,254)}",
-        "dest_ip":     f"10.0.0.{random.randint(1,50)}",
-        "label":       label,
-        "class_name":  LABEL_MAP.get(label, "Unknown"),
-        "confidence":  round(confidence, 4),
-        "severity":    get_severity(label, confidence),
-        interface_ip, _ = interface_ipv4_settings(interface)
-        "features":    x_demo,
-        "shap_result": None,
-        "lime_result": None,
-        "llm_summary": None,
-    }
-
-
-def make_review_summary(summary: str) -> str:
-    """Replace firm blocking advice when the prediction is below the review threshold."""
-    recommendation = "Recommended action:"
-    explanation = summary.split(recommendation, 1)[0].rstrip(" .")
-    return (
-        f"Low confidence ({LOW_CONFIDENCE_THRESHOLD:.0%} threshold): needs review before "
-        f"action. {explanation}. Recommended action: review the traffic and corroborate "
-        "with additional signals; do not block based on this alert alone."
-    )
-
-
-def make_rule_alert(rule: dict) -> dict:
-    """Adapt a packet heuristic event to the dashboard alert contract."""
-    explanation = rule["explanation"]
-    timestamp = float(rule["timestamp"])
-    first_seen = float(rule.get("first_seen", timestamp))
-    last_seen = float(rule.get("last_seen", timestamp))
-    is_port_scan = "port scan" in str(rule["alert_type"]).lower()
-    count = int(rule.get("observed_count", rule.get("distinct_count", 0)))
-    threshold = int(rule.get("threshold", LIVE_SCAN_DISTINCT_PORTS if is_port_scan else LIVE_SCAN_DISTINCT_HOSTS))
-    alert = {
-        "timestamp": datetime.fromtimestamp(timestamp).strftime("%H:%M:%S.%f")[:12],
-        "timestamp_epoch": timestamp,
-        "first_seen": datetime.fromtimestamp(first_seen).strftime("%H:%M:%S.%f")[:12],
-        "last_seen": datetime.fromtimestamp(last_seen).strftime("%H:%M:%S.%f")[:12],
-        "source_ip": rule["source_ip"],
-        "dest_ip": rule["dest_ip"],
-        "label": -2,
-        "class_name": rule["alert_type"],
-        "confidence": None,
-        "severity": "Review",
-        "traffic_label": "Live",
-        "alert_source": "Rule",
-        "rule_alert": True,
-        "target_ips": rule.get("target_ips", []),
-        "targets_truncated": rule.get("targets_truncated", False),
-        "needs_review": True,
-        "needs_review_reason": (
-            "A rule-based scan heuristic threshold was reached. Verify the traffic; "
-            "this is not a trained detector and does not recommend blocking."
-        ),
-        "features": None,
-        "shap_result": None,
-        "lime_result": None,
-        "llm_summary": explanation,
-    }
 
 
 # ── Sidebar ─────────────────────────────────────────────────────
@@ -621,14 +543,8 @@ def render_sidebar():
             key="live_mode",
             on_change=on_live_mode_change,
         )
-                    "target_visibility": capture.target_visibility(),
-                    "arp_requests_by_source": dict(capture.arp_requests_by_source),
-                    "arp_requests_from_configured_attackers": {
-                        source: count
-                        for source, count in capture.arp_requests_by_source.items()
-                        if source in capture.attacker_ips
-                    },
         interface = detect_interface()
+        interface_ip, _ = interface_ipv4_settings(interface)
         flow_timeout = 60.0
         bpf_filter = LIVE_CAPTURE_BPF
         drop_public = LIVE_CAPTURE_DROP_PUBLIC
@@ -640,6 +556,114 @@ def render_sidebar():
             or interface_ip
             or ""
         )
+        ood_threshold = LIVE_OOD_THRESHOLD
+        source_ip_windows = LIVE_CAPTURE_SOURCE_IP_WINDOWS
+        source_window_packets = LIVE_SOURCE_WINDOW_PACKETS
+        source_window_seconds = LIVE_SOURCE_WINDOW_SECONDS
+        if live_mode:
+            interface = st.text_input("Capture interface", value=interface)
+            flow_timeout = st.number_input(
+                "Flow timeout (seconds)", min_value=5.0, max_value=3600.0,
+                value=60.0, step=5.0,
+            )
+            bpf_filter = st.text_input("BPF filter", value=LIVE_CAPTURE_BPF)
+            drop_public = st.checkbox(
+                "Drop public endpoints", value=LIVE_CAPTURE_DROP_PUBLIC
+            )
+            demo_hosts_only = st.checkbox("Demo hosts only", value=LIVE_DEMO_HOSTS_ONLY)
+            demo_hosts = st.text_input(
+                "Demo host IPs", value=demo_hosts,
+                disabled=not demo_hosts_only,
+            )
+            ood_threshold = st.slider(
+                "OOD threshold (fraction)", min_value=0.0, max_value=1.0,
+                value=min(max(LIVE_OOD_THRESHOLD, 0.0), 1.0), step=0.01,
+            )
+            source_ip_windows = st.checkbox(
+                "Aggregate by source IP window",
+                value=LIVE_CAPTURE_SOURCE_IP_WINDOWS,
+            )
+            if source_ip_windows:
+                source_window_packets = st.number_input(
+                    "Packets per source window", min_value=1, max_value=1000,
+                    value=min(max(LIVE_SOURCE_WINDOW_PACKETS, 1), 1000), step=1,
+                )
+                source_window_seconds = st.number_input(
+                    "Source window limit (seconds)", min_value=0.1, max_value=60.0,
+                    value=min(max(LIVE_SOURCE_WINDOW_SECONDS, 0.1), 60.0), step=0.1,
+                )
+            if demo_hosts_only and not demo_hosts.strip():
+                st.warning("Configure demo host IPs; no live flows will be kept.")
+            elif demo_hosts.strip():
+                try:
+                    parse_demo_hosts(demo_hosts)
+                except ValueError:
+                    st.warning("Demo hosts must be individual IP addresses, not CIDRs or subnets.")
+            st.caption("Live mode uses real packets only; demo mode is ignored while enabled.")
+
+        if live_mode and st.session_state.get("live_capture") is not None:
+            capture = st.session_state["live_capture"]
+            with st.expander("Capture diagnostics", expanded=False):
+                st.json({
+                    "capture_status": (
+                        "running" if capture.running else "stopped"
+                    ),
+                    "last_packet_time": capture.last_packet_time,
+                    **capture.metrics,
+                    "target_visibility": capture.target_visibility(),
+                    "arp_requests_by_source": dict(capture.arp_requests_by_source),
+                    "arp_requests_from_configured_attackers": {
+                        source: count
+                        for source, count in capture.arp_requests_by_source.items()
+                        if source in capture.attacker_ips
+                    },
+                })
+
+        return (
+            demo_mode, live_mode, interface, flow_timeout,
+            bpf_filter, drop_public, demo_hosts_only, demo_hosts, ood_threshold,
+            source_ip_windows, source_window_packets, source_window_seconds,
+        )
+
+
+# ── Main content ─────────────────────────────────────────────────
+def render_header():
+    col1, col2, col3 = st.columns([2, 1, 1])
+    with col1:
+        st.markdown(f"""
+        <h1 style='color:{NAVY}; margin-bottom:0'>
+            🛡️ XAI-IDS — IoT Intrusion Detection
+        </h1>
+        <p style='color:#666; margin-top:4px'>
+            K S Institute of Technology | Real-Time Dashboard
+        </p>
+        """, unsafe_allow_html=True)
+    with col2:
+        n = st.session_state["n_processed"]
+        detected = st.session_state["n_detected"]
+        rate = (detected / max(n, 1)) * 100
+        st.metric("Detection Rate", f"{rate:.1f}%", delta=None)
+    with col3:
+        st.metric("Alerts Today", st.session_state["n_detected"])
+
+
+def render_alert_exports() -> None:
+    database = ROOT / "logs" / "alerts.sqlite"
+    with st.container(horizontal=True):
+        st.download_button(
+            "Export alerts as JSON",
+            data=export_alerts(database, "json"),
+            file_name="xai_ids_alerts.json",
+            mime="application/json",
+        )
+        st.download_button(
+            "Export alerts as CSV",
+            data=export_alerts(database, "csv"),
+            file_name="xai_ids_alerts.csv",
+            mime="text/csv",
+        )
+
+
 def _rule_title(alert: dict) -> str:
     alert_type = str(alert.get("class_name", "Rule alert"))
     if "ARP sweep" in alert_type:
@@ -821,107 +845,6 @@ def _render_ml_alert(alert: dict, index: int, view: str) -> None:
                 )
             if alert.get("llm_summary"):
                 st.write(alert["llm_summary"])
-
-
-        ood_threshold = LIVE_OOD_THRESHOLD
-        source_ip_windows = LIVE_CAPTURE_SOURCE_IP_WINDOWS
-        source_window_packets = LIVE_SOURCE_WINDOW_PACKETS
-        source_window_seconds = LIVE_SOURCE_WINDOW_SECONDS
-        if live_mode:
-            interface = st.text_input("Capture interface", value=interface)
-            flow_timeout = st.number_input(
-                "Flow timeout (seconds)", min_value=5.0, max_value=3600.0,
-                value=60.0, step=5.0,
-            )
-            bpf_filter = st.text_input("BPF filter", value=LIVE_CAPTURE_BPF)
-            drop_public = st.checkbox(
-                "Drop public endpoints", value=LIVE_CAPTURE_DROP_PUBLIC
-            )
-            demo_hosts_only = st.checkbox("Demo hosts only", value=LIVE_DEMO_HOSTS_ONLY)
-            demo_hosts = st.text_input(
-                "Demo host IPs", value=LIVE_DEMO_HOSTS,
-                disabled=not demo_hosts_only,
-            )
-            ood_threshold = st.slider(
-                "OOD threshold (fraction)", min_value=0.0, max_value=1.0,
-                value=min(max(LIVE_OOD_THRESHOLD, 0.0), 1.0), step=0.01,
-            )
-            source_ip_windows = st.checkbox(
-                "Aggregate by source IP window",
-                value=LIVE_CAPTURE_SOURCE_IP_WINDOWS,
-            )
-            if source_ip_windows:
-                source_window_packets = st.number_input(
-                    "Packets per source window", min_value=1, max_value=1000,
-                    value=min(max(LIVE_SOURCE_WINDOW_PACKETS, 1), 1000), step=1,
-                )
-                source_window_seconds = st.number_input(
-                    "Source window limit (seconds)", min_value=0.1, max_value=60.0,
-                    value=min(max(LIVE_SOURCE_WINDOW_SECONDS, 0.1), 60.0), step=0.1,
-                )
-            if demo_hosts_only and not demo_hosts.strip():
-                st.warning("Configure demo host IPs; no live flows will be kept.")
-            elif demo_hosts.strip():
-                try:
-                    parse_demo_hosts(demo_hosts)
-                except ValueError:
-                    st.warning("Demo hosts must be individual IP addresses, not CIDRs or subnets.")
-            st.caption("Live mode uses real packets only; demo mode is ignored while enabled.")
-
-        if live_mode and st.session_state.get("live_capture") is not None:
-            capture = st.session_state["live_capture"]
-            with st.expander("Capture diagnostics", expanded=False):
-                st.json({
-                    "capture_status": (
-                        "running" if capture.running else "stopped"
-                    ),
-                    "last_packet_time": capture.last_packet_time,
-                    **capture.metrics,
-                })
-
-        return (
-            demo_mode, live_mode, interface, flow_timeout,
-            bpf_filter, drop_public, demo_hosts_only, demo_hosts, ood_threshold,
-            source_ip_windows, source_window_packets, source_window_seconds,
-        )
-
-
-# ── Main content ─────────────────────────────────────────────────
-def render_header():
-    col1, col2, col3 = st.columns([2, 1, 1])
-    with col1:
-        st.markdown(f"""
-        <h1 style='color:{NAVY}; margin-bottom:0'>
-            🛡️ XAI-IDS — IoT Intrusion Detection
-        </h1>
-        <p style='color:#666; margin-top:4px'>
-            K S Institute of Technology | Real-Time Dashboard
-        </p>
-        """, unsafe_allow_html=True)
-    with col2:
-        n = st.session_state["n_processed"]
-        detected = st.session_state["n_detected"]
-        rate = (detected / max(n, 1)) * 100
-        st.metric("Detection Rate", f"{rate:.1f}%", delta=None)
-    with col3:
-        st.metric("Alerts Today", st.session_state["n_detected"])
-
-
-def render_alert_exports() -> None:
-    database = ROOT / "logs" / "alerts.sqlite"
-    with st.container(horizontal=True):
-        st.download_button(
-            "Export alerts as JSON",
-            data=export_alerts(database, "json"),
-            file_name="xai_ids_alerts.json",
-            mime="application/json",
-        )
-        st.download_button(
-            "Export alerts as CSV",
-            data=export_alerts(database, "csv"),
-            file_name="xai_ids_alerts.csv",
-            mime="text/csv",
-        )
 
 
 def render_alert_stream(alerts: list, view: str):
@@ -1117,7 +1040,6 @@ def enrich_alert(
                 "Needs review; no block recommendation."
             ),
             "shap_result": None,
-        protected_targets = ()
         })
         return alert
 
@@ -1132,34 +1054,19 @@ def enrich_alert(
                 alert["llm_summary"] = make_review_summary(alert["llm_summary"])
     return alert
 
-                iot_device_ips=LIVE_IOT_DEVICE_IPS,
-                monitor_ip=LIVE_MONITOR_IP or interface_ipv4_settings(interface)[0] or "",
 
 # ── Main app ─────────────────────────────────────────────────────
 def main():
     configure_json_logging(ROOT / "logs")
-    try:
-        validate_dashboard_password_configuration(
-            os.getenv("XAI_IDS_DASHBOARD_PASSWORD_HASH")
-        )
-    except ValueError as exc:
-        logger.error("dashboard_startup_refused", extra={"event": "startup_refused"})
-        st.error(str(exc))
-        return
     inject_css()
     init_state()
-    if not require_dashboard_login():
-        return
 
     (
         demo_mode, live_mode, interface, flow_timeout,
         bpf_filter, drop_public, demo_hosts_only, demo_hosts_text, ood_threshold,
         source_ip_windows, source_window_packets, source_window_seconds,
     ) = render_sidebar()
-            interface_ip, interface_network = interface_ipv4_settings(interface)
     render_header()
-            if not allowlist and interface_network is not None:
-                allowlist = (interface_network,)
     if demo_mode:
         st.warning("DEMO DATA, NOT REAL TRAFFIC")
     view_column, refresh_column, limit_column = st.columns(3)
@@ -1171,6 +1078,81 @@ def main():
             horizontal=True,
         )
     with refresh_column:
+        refresh = st.slider("Refresh interval (s)", 1, 10, 2)
+    with limit_column:
+        max_alerts = st.slider("Max alerts shown", 10, 200, 50)
+    render_alert_exports()
+    st.markdown("---")
+
+    @st.fragment(run_every=refresh)
+    def dashboard_fragment():
+        lgbm = st.session_state["lgbm"]
+        shap_exp = st.session_state["shap_exp"]
+        llm_exp = st.session_state["llm_exp"]
+        if not live_mode:
+            lgbm, shap_exp, llm_exp = ensure_models_loaded()
+        new_alerts = []
+        live_config_errors = []
+        protected_targets = ()
+        if live_mode:
+            from dashboard.config_validation import validate_live_capture_settings
+
+            live_config_errors = validate_live_capture_settings(
+                interface=interface,
+                flow_timeout=flow_timeout,
+                bpf_filter=bpf_filter,
+                allowlist=LIVE_CAPTURE_ALLOWLIST,
+                denylist=LIVE_CAPTURE_DENYLIST,
+                broadcast_cidrs=LIVE_CAPTURE_BROADCAST_CIDRS,
+                drop_public=drop_public,
+                capture_promiscuous=LIVE_CAPTURE_PROMISCUOUS,
+                demo_hosts_only=demo_hosts_only,
+                demo_hosts=demo_hosts_text,
+                iot_device_ips=LIVE_IOT_DEVICE_IPS,
+                monitor_ip=LIVE_MONITOR_IP or interface_ipv4_settings(interface)[0] or "",
+                ood_threshold=ood_threshold,
+                source_ip_windows=source_ip_windows,
+                source_window_packets=source_window_packets,
+                source_window_seconds=source_window_seconds,
+                scan_distinct_hosts=LIVE_SCAN_DISTINCT_HOSTS,
+                scan_distinct_ports=LIVE_SCAN_DISTINCT_PORTS,
+                scan_window_seconds=LIVE_SCAN_WINDOW_SECONDS,
+                source_alert_rate_limit=LIVE_SOURCE_ALERT_RATE_LIMIT,
+                source_alert_window_seconds=LIVE_SOURCE_ALERT_WINDOW_SECONDS,
+                capture_stall_seconds=LIVE_CAPTURE_STALL_SECONDS,
+            )
+            if live_config_errors:
+                st.error("Live capture refused because its configuration is invalid:\n- "
+                         + "\n- ".join(live_config_errors))
+                previous_capture = st.session_state.get("live_capture")
+                if previous_capture is not None:
+                    from dashboard.capture_manager import release_shared_capture
+
+                    release_shared_capture(
+                        previous_capture.interface,
+                        st.session_state["capture_session_id"],
+                    )
+                    st.session_state["live_capture"] = None
+                    st.session_state["live_capture_config"] = None
+                lgbm, shap_exp, llm_exp = ensure_models_loaded()
+        if live_mode and not live_config_errors:
+            from dashboard.live_capture import LivePacketCapture
+
+            interface_ip, interface_network = interface_ipv4_settings(interface)
+            allowlist = parse_networks(LIVE_CAPTURE_ALLOWLIST)
+            if not allowlist and interface_network is not None:
+                allowlist = (interface_network,)
+            denylist = parse_networks(LIVE_CAPTURE_DENYLIST)
+            broadcast_networks = parse_networks(LIVE_CAPTURE_BROADCAST_CIDRS)
+            try:
+                sidebar_hosts = parse_demo_hosts(demo_hosts_text)
+                legacy_hosts = parse_demo_hosts(LIVE_DEMO_HOSTS)
+                configured_iot_hosts = parse_iot_device_ips(LIVE_IOT_DEVICE_IPS)
+                demo_hosts = combine_host_networks(
+                    sidebar_hosts, legacy_hosts, configured_iot_hosts
+                )
+            except ValueError:
+                demo_hosts = ()
                 configured_iot_hosts = ()
                 sidebar_hosts = ()
             protected_targets = configured_iot_hosts or sidebar_hosts or (
@@ -1186,86 +1168,6 @@ def main():
                 )
             except ValueError:
                 attacker_ips = ()
-        refresh = st.slider("Refresh interval (s)", 1, 10, 2)
-    with limit_column:
-        max_alerts = st.slider("Max alerts shown", 10, 200, 50)
-    render_alert_exports()
-    st.markdown("---")
-
-    @st.fragment(run_every=refresh)
-    def dashboard_fragment():
-        # Load models
-        if not st.session_state["model_loaded"]:
-            with st.spinner("Loading models..."):
-                lgbm, shap_exp, onnx_engine, llm_exp, scaler, ood_guard = load_models()
-                st.session_state.update({
-                    "lgbm":         lgbm,
-                    "shap_exp":     shap_exp,
-                    "onnx_engine":  onnx_engine,
-                    "llm_exp":      llm_exp,
-                    "scaler":       scaler,
-                    "ood_guard":    ood_guard,
-                    "model_loaded": True,
-                })
-            st.success("Models loaded ✓")
-
-        lgbm     = st.session_state["lgbm"]
-        shap_exp = st.session_state["shap_exp"]
-        llm_exp  = st.session_state["llm_exp"]
-        new_alerts = []
-        live_config_errors = []
-        if live_mode:
-            from dashboard.config_validation import validate_live_capture_settings
-
-            live_config_errors = validate_live_capture_settings(
-                interface=interface,
-                LIVE_IOT_DEVICE_IPS, LIVE_MONITOR_IP, attacker_ips,
-                allowlist, protected_targets,
-                flow_timeout=flow_timeout,
-                bpf_filter=bpf_filter,
-                allowlist=LIVE_CAPTURE_ALLOWLIST,
-                denylist=LIVE_CAPTURE_DENYLIST,
-                broadcast_cidrs=LIVE_CAPTURE_BROADCAST_CIDRS,
-                drop_public=drop_public,
-                capture_promiscuous=LIVE_CAPTURE_PROMISCUOUS,
-                demo_hosts_only=demo_hosts_only,
-                demo_hosts=demo_hosts_text,
-                ood_threshold=ood_threshold,
-                source_ip_windows=source_ip_windows,
-                source_window_packets=source_window_packets,
-                source_window_seconds=source_window_seconds,
-                scan_distinct_hosts=LIVE_SCAN_DISTINCT_HOSTS,
-                scan_distinct_ports=LIVE_SCAN_DISTINCT_PORTS,
-                scan_window_seconds=LIVE_SCAN_WINDOW_SECONDS,
-                source_alert_rate_limit=LIVE_SOURCE_ALERT_RATE_LIMIT,
-                source_alert_window_seconds=LIVE_SOURCE_ALERT_WINDOW_SECONDS,
-                capture_stall_seconds=LIVE_CAPTURE_STALL_SECONDS,
-                    protected_targets=protected_targets,
-                    attacker_ips=attacker_ips,
-            )
-            if live_config_errors:
-                st.error("Live capture refused because its configuration is invalid:\n- "
-                         + "\n- ".join(live_config_errors))
-                previous_capture = st.session_state.get("live_capture")
-                if previous_capture is not None:
-                    previous_capture.stop()
-                    st.session_state["live_capture"] = None
-                    st.session_state["live_capture_config"] = None
-        if live_mode and not live_config_errors:
-            from dashboard.live_capture import LivePacketCapture
-
-            allowlist = parse_networks(LIVE_CAPTURE_ALLOWLIST)
-            denylist = parse_networks(LIVE_CAPTURE_DENYLIST)
-            broadcast_networks = parse_networks(LIVE_CAPTURE_BROADCAST_CIDRS)
-            try:
-                sidebar_hosts = parse_demo_hosts(demo_hosts_text)
-                legacy_hosts = parse_demo_hosts(LIVE_DEMO_HOSTS)
-                configured_iot_hosts = parse_iot_device_ips(LIVE_IOT_DEVICE_IPS)
-                demo_hosts = combine_host_networks(
-                    sidebar_hosts, legacy_hosts, configured_iot_hosts
-                )
-            except ValueError:
-                demo_hosts = ()
 
             def address_filter(source_ip, dest_ip):
                 return flow_is_allowed(
@@ -1288,10 +1190,6 @@ def main():
                     broadcast_networks=broadcast_networks,
                     drop_public=drop_public,
                     demo_only=demo_hosts_only,
-                    "protected_target_ip": _protected_target_for_alert(
-                        {"source_ip": src_ip, "dest_ip": dst_ip},
-                        protected_targets,
-                    ),
                     demo_hosts=demo_hosts,
                 )
 
@@ -1302,21 +1200,14 @@ def main():
                 LIVE_SCAN_DISTINCT_HOSTS, LIVE_SCAN_DISTINCT_PORTS,
                 LIVE_SCAN_WINDOW_SECONDS, LIVE_CAPTURE_PROMISCUOUS,
                 LIVE_SOURCE_ALERT_RATE_LIMIT,
-            if alert.get("rule_alert"):
-                related_alerts = correlate_rule_alert(
-                    alert,
-                    st.session_state["alerts"],
-                )
-                for related_alert in related_alerts:
-                    persist_alert(related_alert, ROOT / "logs" / "alerts.sqlite")
                 LIVE_SOURCE_ALERT_WINDOW_SECONDS,
+                LIVE_IOT_DEVICE_IPS, LIVE_MONITOR_IP, attacker_ips,
+                allowlist, protected_targets, interface_ip,
             )
-            capture = st.session_state.get("live_capture")
-                    _add_protected_target_explanation(alert, protected_targets)
-            if capture is None or st.session_state.get("live_capture_config") != capture_config:
-                if capture is not None:
-                    capture.stop()
-                capture = LivePacketCapture(
+            from dashboard.capture_manager import acquire_shared_capture
+
+            def create_capture():
+                shared_capture = LivePacketCapture(
                     interface,
                     flow_timeout,
                     bpf_filter=bpf_filter,
@@ -1330,17 +1221,27 @@ def main():
                     scan_distinct_ports=LIVE_SCAN_DISTINCT_PORTS,
                     scan_window_seconds=LIVE_SCAN_WINDOW_SECONDS,
                     scan_allowlist=allowlist,
+                    protected_targets=protected_targets,
+                    attacker_ips=attacker_ips,
+                    local_addresses=(interface_ip,) if interface_ip else (),
                 )
-                capture.arp_allowlist = allowlist
-                capture.arp_denylist = denylist
-                capture.arp_broadcast_networks = broadcast_networks
-                capture.arp_drop_public = drop_public
-                capture.arp_demo_only = demo_hosts_only
-                capture.arp_demo_hosts = demo_hosts
-                st.session_state["live_capture"] = capture
-                st.session_state["live_capture_config"] = capture_config
-                capture.start()
-            _add_protected_target_explanation(alert, protected_targets if live_mode else ())
+                shared_capture.arp_allowlist = allowlist
+                shared_capture.arp_denylist = denylist
+                shared_capture.arp_broadcast_networks = broadcast_networks
+                shared_capture.arp_drop_public = drop_public
+                shared_capture.arp_demo_only = demo_hosts_only
+                shared_capture.arp_demo_hosts = demo_hosts
+                return shared_capture
+
+            capture = acquire_shared_capture(
+                interface,
+                capture_config,
+                st.session_state["capture_session_id"],
+                create_capture,
+            )
+            st.session_state["live_capture"] = capture
+            st.session_state["live_capture_config"] = capture_config
+            lgbm, shap_exp, llm_exp = ensure_models_loaded()
             if capture.error:
                 st.error(capture.error)
             if capture.running:
@@ -1377,6 +1278,10 @@ def main():
                     "protocol": flow.packets[0].protocol if flow.packets else None,
                     "packet_rate": packet_rate,
                     "ood_threshold": ood_threshold,
+                    "protected_target_ip": _protected_target_for_alert(
+                        {"source_ip": src_ip, "dest_ip": dst_ip},
+                        protected_targets,
+                    ),
                 }
                 try:
                     enriched = enrich_alert(
@@ -1390,10 +1295,16 @@ def main():
                 except Exception:
                     logger.exception("live_capture_inference_failed")
                     alert["llm_summary"] = "Prediction unavailable; review service logs."
+                    _add_protected_target_explanation(alert, protected_targets)
                     new_alerts.append(alert)
         elif demo_mode:
             if st.session_state.get("live_capture") is not None:
-                st.session_state["live_capture"].stop()
+                from dashboard.capture_manager import release_shared_capture
+
+                release_shared_capture(
+                    st.session_state["live_capture"].interface,
+                    st.session_state["capture_session_id"],
+                )
                 st.session_state["live_capture"] = None
                 st.session_state["live_capture_config"] = None
             alert = generate_demo_alert()
@@ -1404,7 +1315,12 @@ def main():
                 alert["llm_summary"] = "Explanation unavailable; review service logs."
                 new_alerts.append(alert)
         elif st.session_state.get("live_capture") is not None:
-            st.session_state["live_capture"].stop()
+            from dashboard.capture_manager import release_shared_capture
+
+            release_shared_capture(
+                st.session_state["live_capture"].interface,
+                st.session_state["capture_session_id"],
+            )
             st.session_state["live_capture"] = None
             st.session_state["live_capture_config"] = None
 
@@ -1417,9 +1333,17 @@ def main():
             "recent_source_alerts", OrderedDict()
         )
         for alert in new_alerts:
+            _add_protected_target_explanation(alert, protected_targets if live_mode else ())
             if dedupe_ml_alert(alert, recent_ml_alerts):
                 continue
             alert.setdefault("alert_id", make_alert_id())
+            if alert.get("rule_alert"):
+                related_alerts = correlate_rule_alert(
+                    alert,
+                    st.session_state["alerts"],
+                )
+                for related_alert in related_alerts:
+                    persist_alert(related_alert, ROOT / "logs" / "alerts.sqlite")
             if alert.get("live_capture") and rate_limit_ml_alert(
                 alert, recent_source_alerts
             ):

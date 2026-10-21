@@ -11,10 +11,14 @@ from __future__ import annotations
 import ipaddress
 import logging
 import math
+import os
 import socket
 import subprocess
 import threading
 import time
+import fcntl
+import tempfile
+import uuid
 from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
@@ -32,6 +36,39 @@ MAX_TRACKED_SCAN_SOURCES = 4_096
 MAX_PACKETS_PER_SOURCE_WINDOW = 4_096
 DEFAULT_OUTBOUND_FLOW_TTL_SECONDS = 60.0
 DEFAULT_MAX_OUTBOUND_FLOWS = 4_096
+
+
+class InterfaceCaptureLock:
+    """Process-level exclusive lock for one packet-capture interface."""
+
+    def __init__(self, interface: str, lock_directory: Optional[str] = None):
+        safe_interface = "".join(
+            character if character.isalnum() or character in "-_." else "_"
+            for character in interface
+        )
+        directory = lock_directory or tempfile.gettempdir()
+        self.path = os.path.join(
+            directory,
+            f"xai-ids-capture-{os.getuid()}-{safe_interface}.lock",
+        )
+        self._handle = None
+
+    def acquire(self) -> None:
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        handle = open(self.path, "a", encoding="utf-8")
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.close()
+            raise
+        self._handle = handle
+
+    def release(self) -> None:
+        handle = self._handle
+        self._handle = None
+        if handle is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            handle.close()
 
 
 @dataclass
@@ -825,6 +862,7 @@ class LivePacketCapture:
         local_addresses: tuple[str, ...] = (),
         outbound_flow_ttl_seconds: float = DEFAULT_OUTBOUND_FLOW_TTL_SECONDS,
         max_outbound_flows: int = DEFAULT_MAX_OUTBOUND_FLOWS,
+        lock_directory: Optional[str] = None,
         restart_backoff_seconds: float = 1.0,
         max_restart_backoff_seconds: float = 30.0,
     ):
@@ -916,12 +954,27 @@ class LivePacketCapture:
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._lock = threading.Lock()
+        self._interface_lock = InterfaceCaptureLock(
+            self.interface, lock_directory=lock_directory
+        )
         self._processing_error_logged = False
         self.completed: deque[Flow] = deque(maxlen=MAX_CAPTURE_QUEUE)
         self.rule_alerts: deque[dict] = deque(maxlen=MAX_RULE_ALERT_QUEUE)
 
     def start(self) -> None:
         if self.running:
+            return
+        try:
+            self._interface_lock.acquire()
+        except BlockingIOError:
+            self.error = (
+                f"Another XAI-IDS process already owns capture interface "
+                f"{self.interface!r}."
+            )
+            logger.error(
+                "capture_interface_already_owned",
+                extra={"event": "capture_lock_refused", "interface": self.interface},
+            )
             return
         self._stop.clear()
         self.running = True
@@ -937,6 +990,7 @@ class LivePacketCapture:
             thread.join(timeout=3.0)
         if thread is None or not thread.is_alive():
             self.running = False
+            self._interface_lock.release()
 
     def seconds_since_last_packet(self, now: Optional[float] = None) -> Optional[float]:
         reference = self.last_packet_time or self.started_at
@@ -991,6 +1045,7 @@ class LivePacketCapture:
             logger.exception("capture_initialization_failed", extra={"event": "capture_failed"})
         finally:
             self.running = False
+            self._interface_lock.release()
 
     def _on_packet(self, packet: Any) -> None:
         with self._lock:
@@ -1271,6 +1326,7 @@ class LivePacketCapture:
         }
 
     def _queue_rule_alert(self, alert: dict) -> None:
+        alert.setdefault("alert_id", uuid.uuid4().hex)
         with self._lock:
             if len(self.rule_alerts) == self.rule_alerts.maxlen:
                 self.metrics["rule_alerts_dropped_queue"] += 1
