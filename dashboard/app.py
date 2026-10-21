@@ -10,6 +10,8 @@ import time
 import json
 import logging
 import os
+import ipaddress
+import subprocess
 import re
 import hashlib
 import hmac
@@ -44,13 +46,14 @@ from config import (
     LIVE_OOD_THRESHOLD, LIVE_SOURCE_WINDOW_PACKETS, LIVE_SOURCE_WINDOW_SECONDS,
     LIVE_SCAN_DISTINCT_HOSTS, LIVE_SCAN_DISTINCT_PORTS, LIVE_SCAN_WINDOW_SECONDS,
     LIVE_SOURCE_ALERT_RATE_LIMIT, LIVE_SOURCE_ALERT_WINDOW_SECONDS,
+    LIVE_IOT_DEVICE_IPS, LIVE_MONITOR_IP,
     LIVE_CAPTURE_STALL_SECONDS,
     MODEL_DIR, RESULT_DIR, LABEL_MAP, N_CLASSES,
 )
 from data.schema import FEATURE_NAMES
 from dashboard.traffic_safety import (
     flow_filter_reason, flow_is_allowed, is_impossible_network_label, load_ood_guard,
-    parse_demo_hosts, parse_networks,
+    combine_host_networks, parse_demo_hosts, parse_iot_device_ips, parse_networks,
 )
 from dashboard.production import (
     append_withheld_audit,
@@ -119,6 +122,32 @@ def on_demo_mode_change() -> None:
 
 
 def on_live_mode_change() -> None:
+def interface_ipv4_settings(interface: str) -> tuple[Optional[str], Optional[ipaddress.IPv4Network]]:
+    """Resolve the current interface IPv4 address and subnet without static configuration."""
+    try:
+        result = subprocess.run(
+            ["ip", "-4", "-o", "addr", "show", "dev", interface],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        logger.warning("could_not_resolve_capture_interface_address: %s", exc)
+        return None, None
+    if result.returncode != 0:
+        return None, None
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) > 3:
+            try:
+                configured_interface = ipaddress.ip_interface(fields[3])
+            except ValueError:
+                continue
+            if isinstance(configured_interface, ipaddress.IPv4Interface):
+                return str(configured_interface.ip), configured_interface.network
+    return None, None
+
+
     if st.session_state["live_mode"]:
         st.session_state["demo_mode"] = False
 
@@ -370,6 +399,10 @@ def load_models():
         ood_guard = None
 
     return lgbm if loaded else None, shap_exp, onnx_engine, llm_exp, scaler, ood_guard
+    explanation = rule["explanation"]
+    protected_target = rule.get("protected_target_ip")
+    if protected_target and f"target: {protected_target}" not in explanation:
+        explanation = f"{explanation.rstrip()} target: {protected_target}"
 
 
 def get_severity(label: int, confidence: float) -> str:
@@ -383,6 +416,7 @@ def get_severity(label: int, confidence: float) -> str:
         return "Critical"
     if confidence >= 0.80:
         return "High"
+        "protected_target_ip": rule.get("protected_target_ip"),
     if confidence >= 0.60:
         return "Medium"
     return "Low"
@@ -394,6 +428,34 @@ def is_low_confidence_alert(alert: dict) -> bool:
         alert.get("label", 0) > 0
         and alert.get("confidence", 0.0) < LOW_CONFIDENCE_THRESHOLD
     )
+
+def _protected_target_for_alert(alert: dict, protected_hosts: tuple) -> Optional[str]:
+    endpoints = (alert.get("source_ip"), alert.get("dest_ip"))
+    for endpoint in endpoints:
+        if endpoint:
+            try:
+                address = ipaddress.ip_address(str(endpoint))
+            except ValueError:
+                continue
+            for network in protected_hosts:
+                if address.version == network.version and address in network:
+                    return str(address)
+    if protected_hosts:
+        return str(protected_hosts[0].network_address)
+    return None
+
+
+def _add_protected_target_explanation(alert: dict, protected_hosts: tuple) -> None:
+    target = alert.get("protected_target_ip") or _protected_target_for_alert(
+        alert, protected_hosts
+    )
+    if not target:
+        return
+    alert["protected_target_ip"] = target
+    explanation = alert.get("llm_summary") or ""
+    if f"target: {target}" not in explanation:
+        alert["llm_summary"] = f"{explanation.rstrip()} target: {target}".strip()
+
 
 
 def generate_demo_alert() -> dict:
@@ -416,6 +478,7 @@ def generate_demo_alert() -> dict:
         "class_name":  LABEL_MAP.get(label, "Unknown"),
         "confidence":  round(confidence, 4),
         "severity":    get_severity(label, confidence),
+        interface_ip, _ = interface_ipv4_settings(interface)
         "features":    x_demo,
         "shap_result": None,
         "lime_result": None,
@@ -481,12 +544,25 @@ def render_sidebar():
             key="live_mode",
             on_change=on_live_mode_change,
         )
+                    "target_visibility": capture.target_visibility(),
+                    "arp_requests_by_source": dict(capture.arp_requests_by_source),
+                    "arp_requests_from_configured_attackers": {
+                        source: count
+                        for source, count in capture.arp_requests_by_source.items()
+                        if source in capture.attacker_ips
+                    },
         interface = detect_interface()
         flow_timeout = 60.0
         bpf_filter = LIVE_CAPTURE_BPF
         drop_public = LIVE_CAPTURE_DROP_PUBLIC
         demo_hosts_only = False
-        demo_hosts = LIVE_DEMO_HOSTS
+        demo_hosts = (
+            LIVE_IOT_DEVICE_IPS.strip()
+            or LIVE_DEMO_HOSTS
+            or LIVE_MONITOR_IP
+            or interface_ip
+            or ""
+        )
         ood_threshold = LIVE_OOD_THRESHOLD
         source_ip_windows = LIVE_CAPTURE_SOURCE_IP_WINDOWS
         source_window_packets = LIVE_SOURCE_WINDOW_PACKETS
@@ -633,6 +709,10 @@ def render_alert_stream(alerts: list, view: str):
                     st.markdown(f"**Severity:** "
                                 f"<span class='badge' style='background:{col}'>{sev}</span>",
                                 unsafe_allow_html=True)
+                if alert.get("protected_target_ip"):
+                    st.caption(
+                        f"Protected target: `{alert['protected_target_ip']}`"
+                    )
                     st.markdown(f"**Attack type:** {alert_name}")
                     st.markdown(f"**Confidence:** {confidence_display}")
                     st.markdown(f"**Source IP:** `{alert['source_ip']}`")
@@ -891,6 +971,7 @@ def enrich_alert(
                 "Needs review; no block recommendation."
             ),
             "shap_result": None,
+        protected_targets = ()
         })
         return alert
 
@@ -905,6 +986,8 @@ def enrich_alert(
                 alert["llm_summary"] = make_review_summary(alert["llm_summary"])
     return alert
 
+                iot_device_ips=LIVE_IOT_DEVICE_IPS,
+                monitor_ip=LIVE_MONITOR_IP or interface_ipv4_settings(interface)[0] or "",
 
 # ── Main app ─────────────────────────────────────────────────────
 def main():
@@ -927,7 +1010,10 @@ def main():
         bpf_filter, drop_public, demo_hosts_only, demo_hosts_text, ood_threshold,
         source_ip_windows, source_window_packets, source_window_seconds,
     ) = render_sidebar()
+            interface_ip, interface_network = interface_ipv4_settings(interface)
     render_header()
+            if not allowlist and interface_network is not None:
+                allowlist = (interface_network,)
     if demo_mode:
         st.warning("DEMO DATA, NOT REAL TRAFFIC")
     view_column, refresh_column, limit_column = st.columns(3)
@@ -939,6 +1025,21 @@ def main():
             horizontal=True,
         )
     with refresh_column:
+                configured_iot_hosts = ()
+                sidebar_hosts = ()
+            protected_targets = configured_iot_hosts or sidebar_hosts or (
+                parse_iot_device_ips(LIVE_MONITOR_IP or interface_ip)
+                if LIVE_MONITOR_IP or interface_ip else ()
+            )
+            try:
+                attacker_ips = tuple(
+                    str(address.network_address)
+                    for address in parse_iot_device_ips(
+                        os.getenv("XAI_IDS_ATTACKER_IPS", "")
+                    )
+                )
+            except ValueError:
+                attacker_ips = ()
         refresh = st.slider("Refresh interval (s)", 1, 10, 2)
     with limit_column:
         max_alerts = st.slider("Max alerts shown", 10, 200, 50)
@@ -972,6 +1073,8 @@ def main():
 
             live_config_errors = validate_live_capture_settings(
                 interface=interface,
+                LIVE_IOT_DEVICE_IPS, LIVE_MONITOR_IP, attacker_ips,
+                allowlist, protected_targets,
                 flow_timeout=flow_timeout,
                 bpf_filter=bpf_filter,
                 allowlist=LIVE_CAPTURE_ALLOWLIST,
@@ -991,6 +1094,8 @@ def main():
                 source_alert_rate_limit=LIVE_SOURCE_ALERT_RATE_LIMIT,
                 source_alert_window_seconds=LIVE_SOURCE_ALERT_WINDOW_SECONDS,
                 capture_stall_seconds=LIVE_CAPTURE_STALL_SECONDS,
+                    protected_targets=protected_targets,
+                    attacker_ips=attacker_ips,
             )
             if live_config_errors:
                 st.error("Live capture refused because its configuration is invalid:\n- "
@@ -1000,14 +1105,19 @@ def main():
                     previous_capture.stop()
                     st.session_state["live_capture"] = None
                     st.session_state["live_capture_config"] = None
-        if live_mode and not config_errors:
+        if live_mode and not live_config_errors:
             from dashboard.live_capture import LivePacketCapture
 
             allowlist = parse_networks(LIVE_CAPTURE_ALLOWLIST)
             denylist = parse_networks(LIVE_CAPTURE_DENYLIST)
             broadcast_networks = parse_networks(LIVE_CAPTURE_BROADCAST_CIDRS)
             try:
-                demo_hosts = parse_demo_hosts(demo_hosts_text)
+                sidebar_hosts = parse_demo_hosts(demo_hosts_text)
+                legacy_hosts = parse_demo_hosts(LIVE_DEMO_HOSTS)
+                configured_iot_hosts = parse_iot_device_ips(LIVE_IOT_DEVICE_IPS)
+                demo_hosts = combine_host_networks(
+                    sidebar_hosts, legacy_hosts, configured_iot_hosts
+                )
             except ValueError:
                 demo_hosts = ()
 
@@ -1032,6 +1142,10 @@ def main():
                     broadcast_networks=broadcast_networks,
                     drop_public=drop_public,
                     demo_only=demo_hosts_only,
+                    "protected_target_ip": _protected_target_for_alert(
+                        {"source_ip": src_ip, "dest_ip": dst_ip},
+                        protected_targets,
+                    ),
                     demo_hosts=demo_hosts,
                 )
 
@@ -1045,6 +1159,7 @@ def main():
                 LIVE_SOURCE_ALERT_WINDOW_SECONDS,
             )
             capture = st.session_state.get("live_capture")
+                    _add_protected_target_explanation(alert, protected_targets)
             if capture is None or st.session_state.get("live_capture_config") != capture_config:
                 if capture is not None:
                     capture.stop()
@@ -1072,6 +1187,7 @@ def main():
                 st.session_state["live_capture"] = capture
                 st.session_state["live_capture_config"] = capture_config
                 capture.start()
+            _add_protected_target_explanation(alert, protected_targets if live_mode else ())
             if capture.error:
                 st.error(capture.error)
             if capture.running:
@@ -1086,7 +1202,9 @@ def main():
                     f"Capture stalled: no packets in {int(stalled_seconds)} seconds."
                 )
             for rule in capture.poll_rule_alerts():
-                new_alerts.append(make_rule_alert(rule))
+                new_alert = make_rule_alert(rule)
+                _add_protected_target_explanation(new_alert, protected_targets)
+                new_alerts.append(new_alert)
             for flow in capture.poll_completed():
                 src_ip, src_port = flow.forward_endpoint
                 endpoints = list(flow.key[:2])
@@ -1108,12 +1226,14 @@ def main():
                     "ood_threshold": ood_threshold,
                 }
                 try:
-                    new_alerts.append(enrich_alert(
+                    enriched = enrich_alert(
                         alert, lgbm, st.session_state["scaler"], shap_exp, llm_exp,
                         scale_features=True,
                         ood_guard=st.session_state["ood_guard"],
                         ood_threshold=ood_threshold,
-                    ))
+                    )
+                    _add_protected_target_explanation(enriched, protected_targets)
+                    new_alerts.append(enriched)
                 except Exception:
                     logger.exception("live_capture_inference_failed")
                     alert["llm_summary"] = "Prediction unavailable; review service logs."

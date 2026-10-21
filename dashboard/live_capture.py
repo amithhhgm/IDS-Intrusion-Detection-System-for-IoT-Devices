@@ -210,6 +210,50 @@ def packet_to_record(packet: Any, timestamp: Optional[float] = None) -> Optional
     )
 
 
+def _icmp_unreachable_scan_record(
+    packet: Any,
+    protected_targets: tuple[str, ...],
+) -> Optional[PacketRecord]:
+    """Recover the original probed target and port from an ICMP unreachable."""
+    if not protected_targets:
+        return None
+    from scapy.layers.inet import ICMP, IP, IPerror, TCPerror, UDPerror
+
+    try:
+        icmp = packet.getlayer(ICMP)
+        embedded_ip = packet.getlayer(IPerror)
+        outer_ip = packet.getlayer(IP)
+    except AttributeError:
+        return None
+    if (
+        icmp is None
+        or int(getattr(icmp, "type", -1)) != 3
+        or embedded_ip is None
+        or outer_ip is None
+        or str(embedded_ip.dst) not in protected_targets
+    ):
+        return None
+    embedded_transport = (
+        packet.getlayer(TCPerror) or packet.getlayer(UDPerror)
+    )
+    if embedded_transport is None:
+        return None
+    protocol = int(getattr(embedded_ip, "proto", 0) or 0)
+    if protocol not in (6, 17):
+        return None
+    return PacketRecord(
+        timestamp=float(getattr(packet, "time", time.time())),
+        length=len(packet),
+        payload_length=0,
+        src=str(outer_ip.dst),
+        dst=str(embedded_ip.dst),
+        src_port=0,
+        dst_port=int(getattr(embedded_transport, "dport", 0) or 0),
+        protocol=protocol,
+        header_length=20,
+    )
+
+
 class FlowAssembler:
     """Group packets into bidirectional five-tuple flows and expire idle flows."""
 
@@ -339,6 +383,7 @@ class ScanHeuristic:
         window_seconds: float = 2.0,
         max_sources: int = MAX_TRACKED_SCAN_SOURCES,
         allowed_networks: tuple = (),
+        protected_hosts: Optional[tuple] = None,
     ):
         if distinct_hosts < 1 or distinct_ports < 1 or max_sources < 1:
             raise ValueError("scan thresholds must be at least 1")
@@ -349,6 +394,7 @@ class ScanHeuristic:
         self.window_seconds = window_seconds
         self.max_sources = max_sources
         self.allowed_networks = allowed_networks
+        self.protected_hosts = protected_hosts
         self._packets: OrderedDict[str, deque[PacketRecord]] = OrderedDict()
         self._last_alert: OrderedDict[str, float] = OrderedDict()
         self._arp_targets: OrderedDict[
@@ -381,6 +427,7 @@ class ScanHeuristic:
                     item.protocol in (6, 17)
                     and item.dst_port > 0
                     and self._is_local_destination(item.dst)
+                    and self._is_protected_destination(item.dst)
                 ):
                     ports_by_host[item.dst].add(item.dst_port)
 
@@ -436,6 +483,15 @@ class ScanHeuristic:
                     f"Protocol mix: {protocol_mix}. Counted target: {destination}. "
                     "No block recommendation."
                 )
+            protected_target = next(
+                (
+                    target for target in hosts
+                    if self._is_protected_destination(target)
+                ),
+                None,
+            )
+            if protected_target is not None:
+                explanation += f" target: {protected_target}."
             return {
                 "timestamp": packet.timestamp,
                 "source_ip": packet.src,
@@ -444,6 +500,7 @@ class ScanHeuristic:
                 "distinct_count": count,
                 "target_ips": target_ips,
                 "targets_truncated": targets_truncated,
+                "protected_target_ip": protected_target,
                 "window_seconds": self.window_seconds,
                 "protocol_mix": protocol_mix,
                 "explanation": explanation,
@@ -466,6 +523,18 @@ class ScanHeuristic:
         return any(
             address.version == network.version and address in network
             for network in self.allowed_networks
+        )
+
+    def _is_protected_destination(self, destination: str) -> bool:
+        if self.protected_hosts is None:
+            return True
+        try:
+            address = ipaddress.ip_address(destination)
+        except ValueError:
+            return False
+        return any(
+            address.version == network.version and address in network
+            for network in self.protected_hosts
         )
 
     def process_arp_request(self, sender_ip: str, sender_mac: str, target_ip: str, timestamp: float) -> Optional[dict]:
@@ -497,12 +566,25 @@ class ScanHeuristic:
                 f"with ARP who-has requests within {self.window_seconds:g} s. "
                 "No block recommendation."
             )
+            target_ips = sorted(distinct_targets)[:20]
+            protected_target = next(
+                (
+                    target for target in distinct_targets
+                    if self._is_protected_destination(target)
+                ),
+                None,
+            )
+            if protected_target is not None:
+                explanation += f" target: {protected_target}."
             return {
                 "timestamp": timestamp,
                 "source_ip": sender_ip,
                 "dest_ip": sender_mac,
                 "alert_type": "Possible host discovery (rule-based, ARP sweep)",
                 "distinct_count": len(distinct_targets),
+                "target_ips": target_ips,
+                "targets_truncated": len(distinct_targets) > len(target_ips),
+                "protected_target_ip": protected_target,
                 "window_seconds": self.window_seconds,
                 "protocol_mix": "ARP",
                 "explanation": explanation,
@@ -571,6 +653,8 @@ class LivePacketCapture:
         scan_window_seconds: float = 2.0,
         promiscuous: bool = False,
         scan_allowlist: tuple = (),
+        protected_targets: Optional[tuple] = None,
+        attacker_ips: tuple = (),
         restart_backoff_seconds: float = 1.0,
         max_restart_backoff_seconds: float = 30.0,
     ):
@@ -592,12 +676,35 @@ class LivePacketCapture:
         self.promiscuous = promiscuous
         self.address_filter = address_filter
         self.address_filter_reason = address_filter_reason
+        protected_networks = tuple(
+            value
+            if isinstance(value, (ipaddress.IPv4Network, ipaddress.IPv6Network))
+            else ipaddress.ip_network(
+                f"{ipaddress.ip_address(str(value))}/"
+                f"{ipaddress.ip_address(str(value)).max_prefixlen}"
+            )
+            for value in (protected_targets or ())
+        )
         self.scan_heuristic = ScanHeuristic(
             distinct_hosts=scan_distinct_hosts,
             distinct_ports=scan_distinct_ports,
             window_seconds=scan_window_seconds,
             allowed_networks=scan_allowlist,
+            protected_hosts=protected_networks if protected_targets is not None else None,
         )
+        self.protected_target_ips = tuple(
+            str(value.network_address)
+            if isinstance(value, (ipaddress.IPv4Network, ipaddress.IPv6Network))
+            else str(value)
+            for value in protected_networks
+        )
+        self.attacker_ips = frozenset(
+            str(ipaddress.ip_address(str(value))) for value in attacker_ips
+        )
+        self.target_visibility_counts = {
+            target: 0 for target in self.protected_target_ips
+        }
+        self.arp_requests_by_source: dict[str, int] = {}
         self.metrics: dict[str, int] = {
             "packets_captured": 0,
             "packets_accepted": 0,
@@ -724,6 +831,18 @@ class LivePacketCapture:
             with self._lock:
                 self.metrics["arp_packets_seen"] += 1
                 self.last_packet_time = float(getattr(packet, "time", time.time()))
+                if int(getattr(arp_layer, "op", 0) or 0) == 1:
+                    if (
+                        sender_ip not in self.arp_requests_by_source
+                        and len(self.arp_requests_by_source) >= MAX_TRACKED_SCAN_SOURCES
+                    ):
+                        self.arp_requests_by_source.pop(
+                            next(iter(self.arp_requests_by_source))
+                        )
+                    self.arp_requests_by_source[sender_ip] = (
+                        self.arp_requests_by_source.get(sender_ip, 0) + 1
+                    )
+                self._count_target_visibility_locked(sender_ip, target_ip)
             if not self._address_pair_allowed(
                 sender_ip,
                 target_ip,
@@ -751,6 +870,7 @@ class LivePacketCapture:
             return
         with self._lock:
             self.last_packet_time = record.timestamp
+            self._count_target_visibility_locked(record.src, record.dst)
         if not self._address_pair_allowed(
             record.src,
             record.dst,
@@ -758,7 +878,10 @@ class LivePacketCapture:
             demo_hosts=self.arp_demo_hosts,
         ):
             return
-        rule_alert = self.scan_heuristic.process(record)
+        icmp_scan_record = _icmp_unreachable_scan_record(
+            packet, self.protected_target_ips
+        )
+        rule_alert = self.scan_heuristic.process(icmp_scan_record or record)
         if rule_alert is not None:
             self._queue_rule_alert(rule_alert)
         queued = self.assembler.add_packet(record)
@@ -921,6 +1044,39 @@ class LivePacketCapture:
 
     def flush_flows(self) -> None:
         self._queue(self.assembler.flush())
+
+    def _count_target_visibility_locked(self, source: str, destination: str) -> None:
+        for target in self.target_visibility_counts:
+            if source == target or destination == target:
+                self.target_visibility_counts[target] += 1
+
+    def target_visibility(self, now: Optional[float] = None) -> dict[str, dict[str, Any]]:
+        """Return per-target packet visibility after the initial ten-second window."""
+        elapsed = max(
+            (time.time() if now is None else now) - self.started_at,
+            0.0,
+        ) if self.started_at is not None else 0.0
+        with self._lock:
+            counts = dict(self.target_visibility_counts)
+        return {
+            target: {
+                "status": (
+                    "visible" if count
+                    else (
+                        f"NOT VISIBLE: no packets to/from {target} seen in "
+                        f"{min(int(elapsed), 10)} seconds"
+                        if elapsed >= 10 else f"waiting for 10-second check ({int(elapsed)}s)"
+                    )
+                ),
+                "packets_to_or_from_target": count,
+                "seconds_observed": min(int(elapsed), 10),
+                "likely_causes_if_not_visible": (
+                    "Wi-Fi client isolation, unicast traffic between other clients, "
+                    "or capture not running in the traffic path."
+                ),
+            }
+            for target, count in counts.items()
+        }
 
     def _queue_rule_alert(self, alert: dict) -> None:
         with self._lock:

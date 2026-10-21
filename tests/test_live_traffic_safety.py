@@ -11,6 +11,7 @@ from dashboard.traffic_safety import (
     flow_is_allowed,
     is_impossible_network_label,
     parse_demo_hosts,
+    parse_iot_device_ips,
     parse_networks,
 )
 
@@ -69,6 +70,14 @@ def test_demo_hosts_accept_individual_ips_and_reject_cidrs():
     assert len(parse_demo_hosts("192.168.1.37,2001:db8::1")) == 2
     with pytest.raises(ValueError):
         parse_demo_hosts("192.168.1.0/24")
+
+
+def test_iot_device_ips_accept_individual_addresses_and_reject_cidrs_or_invalid_ips():
+    assert len(parse_iot_device_ips("192.168.1.37,2001:db8::10")) == 2
+    with pytest.raises(ValueError):
+        parse_iot_device_ips("192.168.1.0/24")
+    with pytest.raises(ValueError):
+        parse_iot_device_ips("not-an-ip")
 
 
 def test_ood_guard_flags_out_of_range_benign_vector_but_accepts_training_row():

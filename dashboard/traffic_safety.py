@@ -45,6 +45,24 @@ def parse_demo_hosts(values: str | Iterable[str] | None) -> tuple:
     return tuple(hosts)
 
 
+def parse_iot_device_ips(values: str | Iterable[str] | None) -> tuple:
+    """Parse protected device addresses as exact individual IPs."""
+    return parse_demo_hosts(values)
+
+
+def combine_host_networks(*host_lists: tuple) -> tuple:
+    """Combine host network tuples without duplicate addresses."""
+    combined = []
+    seen = set()
+    for hosts in host_lists:
+        for host in hosts:
+            key = (host.version, int(host.network_address), host.prefixlen)
+            if key not in seen:
+                seen.add(key)
+                combined.append(host)
+    return tuple(combined)
+
+
 def _matches_any(address, networks: tuple) -> bool:
     for network in networks:
         if address.version == network.version and address in network:

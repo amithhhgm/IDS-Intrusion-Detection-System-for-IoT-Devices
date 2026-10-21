@@ -41,6 +41,8 @@ def test_live_config_accepts_valid_fake_values():
         ("interface", "", "non-empty"),
         ("allowlist", "invalid-cidr", "invalid IP address or CIDR"),
         ("demo_hosts", "192.168.1.0/24", "individual IP addresses"),
+        ("iot_device_ips", "192.168.1.0/24", "individual IP addresses"),
+        ("iot_device_ips", "not-an-ip", "individual IP addresses"),
         ("ood_threshold", 1.1, "between 0 and 1"),
         ("flow_timeout", float("inf"), "between 5 and 3600"),
         ("scan_distinct_hosts", 0, "between 1 and 1000"),
@@ -106,6 +108,39 @@ def test_sqlite_alert_retention_and_json_csv_exports(tmp_path):
     csv_rows = list(csv.DictReader(io.StringIO(export_alerts(database, "csv"))))
     assert {row["alert_id"] for row in csv_rows} == {"fake-2", "fake-3"}
     assert json.loads(csv_rows[0]["target_ips"]) == ["192.0.2.21", "192.0.2.22"]
+
+
+def test_protected_target_is_retained_in_alert_exports_and_withheld_audit(tmp_path):
+    import json
+
+    from dashboard.production import (
+        ALERT_EXPORT_FIELDS,
+        append_withheld_audit,
+        export_alerts,
+        load_alerts,
+        persist_alert,
+    )
+
+    alert = {
+        "alert_id": "protected-target",
+        "timestamp": "12:00:00",
+        "source_ip": "192.0.2.10",
+        "dest_ip": "192.0.2.20",
+        "label": -2,
+        "class_name": "Possible port scan (rule-based)",
+        "protected_target_ip": "192.0.2.20",
+        "needs_review_reason": "rule alert",
+    }
+    database = tmp_path / "alerts.sqlite"
+    persist_alert(alert, database)
+
+    assert "protected_target_ip" in ALERT_EXPORT_FIELDS
+    assert load_alerts(database)[0]["protected_target_ip"] == "192.0.2.20"
+    assert json.loads(export_alerts(database, "json"))[0]["protected_target_ip"] == "192.0.2.20"
+
+    audit_path = tmp_path / "withheld.jsonl"
+    append_withheld_audit(alert, audit_path)
+    assert json.loads(audit_path.read_text())["protected_target_ip"] == "192.0.2.20"
 
 
 def test_withheld_audit_rotates_and_excludes_payloads(tmp_path):

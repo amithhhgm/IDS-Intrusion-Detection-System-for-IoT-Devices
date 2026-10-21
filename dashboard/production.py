@@ -40,6 +40,7 @@ ALERT_EXPORT_FIELDS = (
     "needs_review_reason",
     "target_ips",
     "targets_truncated",
+    "protected_target_ip",
 )
 
 
@@ -247,6 +248,8 @@ def append_withheld_audit(
     if alert.get("target_ips") is not None:
         payload["target_ips"] = alert["target_ips"]
         payload["targets_truncated"] = bool(alert.get("targets_truncated", False))
+    if alert.get("protected_target_ip") is not None:
+        payload["protected_target_ip"] = alert["protected_target_ip"]
     line = (json.dumps(payload, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
     if len(line) > max_bytes:
         raise ValueError("withheld-flow audit record exceeds the configured size cap")

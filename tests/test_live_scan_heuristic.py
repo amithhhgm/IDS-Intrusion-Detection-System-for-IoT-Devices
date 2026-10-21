@@ -82,6 +82,177 @@ def test_distinct_ports_on_one_host_trigger_port_scan_rule():
     assert emitted[0]["protocol_mix"] == "TCP"
 
 
+@pytest.mark.parametrize("protocol", [6, 17])
+def test_protected_iot_port_scan_triggers_for_tcp_or_udp(protocol):
+    detector = ScanHeuristic(
+        distinct_hosts=20,
+        distinct_ports=10,
+        window_seconds=2.0,
+        allowed_networks=LAN_ALLOWLIST,
+        protected_hosts=(ipaddress.ip_network("172.20.10.2/32"),),
+    )
+    emitted = None
+    for index in range(10):
+        emitted = detector.process(
+            packet(
+                index * 0.1,
+                "172.20.10.4",
+                "172.20.10.2",
+                1000 + index,
+                protocol=protocol,
+            )
+        ) or emitted
+
+    assert emitted is not None
+    assert emitted["alert_type"] == "Possible port scan (rule-based)"
+    assert emitted["dest_ip"] == "172.20.10.2"
+    assert emitted["protected_target_ip"] == "172.20.10.2"
+    assert "target: 172.20.10.2" in emitted["explanation"]
+
+
+def test_port_scan_for_non_protected_lan_host_does_not_trigger():
+    detector = ScanHeuristic(
+        distinct_hosts=20,
+        distinct_ports=10,
+        allowed_networks=LAN_ALLOWLIST,
+        protected_hosts=(ipaddress.ip_network("172.20.10.2/32"),),
+    )
+    alerts = [
+        detector.process(
+            packet(index * 0.1, "172.20.10.4", "172.20.10.3", 1000 + index, 17)
+        )
+        for index in range(10)
+    ]
+
+    assert alerts == [None] * 10
+
+
+def test_port_scan_targets_any_of_multiple_iot_devices():
+    detector = ScanHeuristic(
+        distinct_hosts=20,
+        distinct_ports=10,
+        allowed_networks=LAN_ALLOWLIST,
+        protected_hosts=(
+            ipaddress.ip_network("172.20.10.2/32"),
+            ipaddress.ip_network("172.20.10.5/32"),
+        ),
+    )
+    emitted = None
+    for index in range(10):
+        emitted = detector.process(
+            packet(
+                index * 0.1,
+                "172.20.10.4",
+                "172.20.10.5",
+                2000 + index,
+                17,
+            )
+        ) or emitted
+
+    assert emitted is not None
+    assert emitted["protected_target_ip"] == "172.20.10.5"
+
+
+def test_monitor_ip_as_fallback_protected_target_keeps_port_scan_detection():
+    monitor_target = ipaddress.ip_network("172.20.10.4/32")
+    detector = ScanHeuristic(
+        distinct_hosts=20,
+        distinct_ports=10,
+        allowed_networks=LAN_ALLOWLIST,
+        protected_hosts=(monitor_target,),
+    )
+    emitted = None
+    for index in range(10):
+        emitted = detector.process(
+            packet(
+                index * 0.1,
+                "172.20.10.8",
+                "172.20.10.4",
+                3000 + index,
+                6,
+            )
+        ) or emitted
+
+    assert emitted is not None
+    assert emitted["protected_target_ip"] == "172.20.10.4"
+
+
+def test_current_capture_interface_address_can_be_used_as_dynamic_target(monkeypatch):
+    from types import SimpleNamespace
+
+    from dashboard.app import interface_ipv4_settings
+
+    monkeypatch.setattr(
+        "dashboard.app.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=0,
+            stdout="3: wlp8s0 inet 172.31.44.8/24 brd 172.31.44.255 scope global dynamic wlp8s0\n",
+        ),
+    )
+
+    assert interface_ipv4_settings("wlp8s0") == (
+        "172.31.44.8",
+        ipaddress.ip_network("172.31.44.0/24"),
+    )
+
+
+def test_icmp_unreachable_port_scan_uses_embedded_protected_target_and_port():
+    from scapy.all import Ether, ICMP, IP, UDP
+    from scapy.layers.inet import IPerror, UDPerror
+
+    capture = LivePacketCapture(
+        interface="lo",
+        scan_distinct_hosts=20,
+        scan_distinct_ports=10,
+        scan_allowlist=LAN_ALLOWLIST,
+        protected_targets=("172.20.10.2",),
+    )
+    alerts = []
+    for index in range(10):
+        raw = (
+            Ether()
+            / IP(src="172.20.10.2", dst="172.20.10.4")
+            / ICMP(type=3, code=3)
+            / IPerror(src="172.20.10.4", dst="172.20.10.2", proto=17)
+            / UDPerror(sport=40000, dport=4000 + index)
+        )
+        parsed = Ether(bytes(raw))
+        parsed.time = index * 0.1
+        capture._on_packet(parsed)
+        alerts.extend(capture.poll_rule_alerts())
+
+    assert len(alerts) == 1
+    assert alerts[0]["alert_type"] == "Possible port scan (rule-based)"
+    assert alerts[0]["source_ip"] == "172.20.10.4"
+    assert alerts[0]["dest_ip"] == "172.20.10.2"
+    assert alerts[0]["protected_target_ip"] == "172.20.10.2"
+
+
+def test_capture_tracks_protected_target_visibility_and_attacker_arp_requests():
+    from scapy.all import ARP, Ether, IP
+
+    capture = LivePacketCapture(
+        interface="lo",
+        protected_targets=("172.20.10.2",),
+        attacker_ips=("172.20.10.4",),
+    )
+    packet_with_target = Ether() / IP(src="172.20.10.2", dst="172.20.10.4")
+    packet_with_target.time = 1.0
+    capture._on_packet(packet_with_target)
+    arp_request = Ether() / ARP(
+        op=1,
+        hwsrc="00:11:22:33:44:55",
+        psrc="172.20.10.4",
+        pdst="172.20.10.2",
+    )
+    arp_request.time = 2.0
+    capture._on_packet(arp_request)
+
+    assert capture.target_visibility_counts["172.20.10.2"] == 2
+    assert capture.arp_requests_by_source["172.20.10.4"] == 1
+    assert capture.target_visibility(now=20.0)["172.20.10.2"]["status"] == "visible"
+
+
 def test_only_one_rule_alert_per_source_per_sliding_window():
     detector = ScanHeuristic(
         distinct_hosts=5, window_seconds=2.0, allowed_networks=LAN_ALLOWLIST
@@ -162,6 +333,7 @@ def test_dashboard_rule_alert_is_separate_from_model_alert():
         "dest_ip": "multiple hosts",
         "alert_type": "Possible host discovery (rule-based)",
         "explanation": "Observed scan pattern. No block recommendation.",
+        "protected_target_ip": "172.20.10.2",
     })
 
     assert alert["alert_source"] == "Rule"
@@ -171,6 +343,8 @@ def test_dashboard_rule_alert_is_separate_from_model_alert():
     assert alert["features"] is None
     assert "ood_score" not in alert
     assert "No block recommendation" in alert["llm_summary"]
+    assert "target: 172.20.10.2" in alert["llm_summary"]
+    assert alert["protected_target_ip"] == "172.20.10.2"
 
 
 def test_arp_who_has_sweep_triggers_after_six_distinct_targets():

@@ -32,14 +32,9 @@ def test_live_capture_script_uses_venv_python():
     assert "ERROR: Scapy is unavailable" not in result.stdout
     assert "ERROR: Demo hosts only is enabled" not in result.stdout
     assert "Network: 127.0.0.0/8" in result.stdout
-    assert (
-        "ARP sweep: sudo nmap -sn -PR 127.0.0.0/8"
-        in result.stdout
-    )
-    assert (
-        "Port scan: sudo nmap -sS -T4 -p 1-100 127.0.0.1"
-        in result.stdout
-    )
+    assert "Protected target IPs: 127.0.0.1" in result.stdout
+    assert "This preflight does not initiate scans." in result.stdout
+    assert "sudo nmap" not in result.stdout
 
 
 def test_live_capture_preflight_fails_with_one_line_on_monitor_ip_mismatch():
@@ -82,8 +77,8 @@ def test_live_capture_script_requires_demo_hosts_when_demo_only_requested():
         check=False,
     )
 
-    assert result.returncode != 0
-    assert "Demo hosts only is enabled but XAI_IDS_DEMO_HOSTS is empty" in result.stderr
+    assert result.returncode == 0, result.stderr
+    assert "Protected target IPs: 127.0.0.1" in result.stdout
 
 
 def test_live_capture_defaults_are_read_from_env(monkeypatch):
@@ -124,6 +119,27 @@ def test_live_capture_script_rejects_cidr_demo_hosts():
 
     assert result.returncode != 0
     assert "single IP addresses, not CIDRs" in result.stderr
+
+
+def test_live_capture_script_rejects_cidr_iot_device_ips():
+    env = os.environ.copy()
+    env["INTERFACE"] = "lo"
+    env["XAI_IDS_MONITOR_IP"] = "127.0.0.1"
+    env["XAI_IDS_IOT_DEVICE_IPS"] = "127.0.0.0/8"
+    env["XAI_IDS_DEMO_HOSTS_ONLY"] = "true"
+    env["XAI_IDS_SKIP_CAPABILITY_CHECK"] = "true"
+
+    result = subprocess.run(
+        ["bash", str(SCRIPT)],
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    assert "IoT target values must be single IP addresses, not CIDRs" in result.stderr
 
 
 def test_live_capture_script_loads_dotenv_safely_with_environment_precedence(tmp_path):

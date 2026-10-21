@@ -196,6 +196,7 @@ If the password is unknown, reset it from a visible interactive terminal:
 
 Enter the new password twice. The launcher stores only its SHA-256 hex digest
 in `.env`, preserves other lines, sets the file mode to `600`, and then starts
+| `XAI_IDS_MONITOR_IP` | interface address | Monitor host address, validated separately from protected IoT IPs. |
 the dashboard. It aborts without changing `.env` when input is non-interactive,
 empty, or mismatched. If `XAI_IDS_DASHBOARD_PASSWORD_HASH` is already exported,
 the launcher warns because that environment value overrides `.env`; run
@@ -223,7 +224,7 @@ denylist drops it when either endpoint matches.
 | --- | --- | --- |
 | `XAI_IDS_CAPTURE_BPF` | empty | Optional Scapy/libpcap BPF expression. |
 | `XAI_IDS_CAPTURE_PROMISCUOUS` | `false` | Request promiscuous capture; requires NET_ADMIN, so keep disabled in the NET_RAW-only Docker option. |
-| `XAI_IDS_CAPTURE_ALLOWLIST` | empty | Only keep flows matching an endpoint. |
+| `XAI_IDS_CAPTURE_ALLOWLIST` | empty | Only keep flows matching an endpoint; when empty, use the current capture-interface subnet dynamically. |
 | `XAI_IDS_CAPTURE_DENYLIST` | empty | Drop flows matching either endpoint. |
 | `XAI_IDS_CAPTURE_BROADCAST_CIDRS` | `255.255.255.255/32` | Broadcast IPs/networks to drop, including directed broadcasts. |
 | `XAI_IDS_DROP_PUBLIC` | `true` | Also drop flows with public endpoints. |
@@ -237,21 +238,25 @@ denylist drops it when either endpoint matches.
 | `XAI_IDS_SOURCE_ALERT_WINDOW_SECONDS` | `60.0` | Per-source ML alert rate-limit window. |
 | `XAI_IDS_CAPTURE_STALL_SECONDS` | `30` | Seconds without a packet before the visible stalled-capture warning. |
 | `XAI_IDS_ATTACKER_IPS` | empty | Optional attacker laptop IP address(es), each a single IP. |
-| `XAI_IDS_DEMO_HOSTS` | monitor IP | Individual IP addresses allowed by the sidebar's “Demo hosts only” filter; do not use CIDRs here. |
+| `XAI_IDS_IOT_DEVICE_IPS` | empty | Protected IoT device IPs, comma-separated exact addresses; CIDRs are rejected. |
+| `XAI_IDS_DEMO_HOSTS` | current monitor IP | Backward-compatible individual IP addresses admitted by the demo-host filter; CIDRs are rejected. |
 | `XAI_IDS_DEMO_HOSTS_ONLY` | `true` | Drop flows unless source or destination matches a configured demo host. |
 | `XAI_IDS_OOD_THRESHOLD` | `0.10` | Fraction of features outside training p01-p99 that withholds classification. |
 
 The live-safe defaults enable **Demo hosts only**, **Drop public endpoints**,
-and the OOD guard. The demo-host filter admits any flow whose source **or**
-destination IP matches
-one of the individual addresses in `XAI_IDS_DEMO_HOSTS`. With only the monitor
-IP listed, the stream therefore includes all traffic to or from the monitor,
-not just traffic from a known attacker, including private-gateway flows unless
-the gateway is added to `XAI_IDS_CAPTURE_DENYLIST`. A dynamic gateway is not
-auto-discovered or excluded. Attacker IPs are optional; when set,
-add each exact address to `XAI_IDS_DEMO_HOSTS` too. The separate
-`XAI_IDS_CAPTURE_ALLOWLIST` can remain broader, but `XAI_IDS_DEMO_HOSTS` does
-not accept CIDRs. **Drop public endpoints** keeps internet-address flows out;
+and the OOD guard. `XAI_IDS_IOT_DEVICE_IPS` is the preferred list of defended
+devices and is used by port-scan rules, target visibility, alert cards, exports,
+and audits. The sidebar's **Demo host IPs** defaults to this list when
+configured. `XAI_IDS_DEMO_HOSTS` remains supported as a backward-compatible
+filter; if no IoT IP or legacy demo host is configured, the current capture
+interface address is used as the protected target. `XAI_IDS_MONITOR_IP` is an
+optional exact-address override; leave it unset on a hotspot with dynamic
+leases. The demo-host filter admits flows whose source or destination matches
+the protected/demo host list. Attacker IPs are optional; packets involving a
+protected target pass the endpoint filter because the target itself is
+allowlisted. The separate `XAI_IDS_CAPTURE_ALLOWLIST` can remain broader, but
+`XAI_IDS_DEMO_HOSTS` and `XAI_IDS_IOT_DEVICE_IPS` do not accept CIDRs.
+**Drop public endpoints** keeps internet-address flows out;
 it does not narrow traffic between local hosts. A monitor-origin sweep passes
 because the monitor is the source endpoint of each outgoing probe.
 
@@ -406,29 +411,24 @@ assignment patterns.
 #### Live demo checklist
 
 1. Close background apps that create unrelated network traffic.
-2. Set a BPF filter for the intended demo host and exclude multicast/broadcast.
-3. Run `./scripts/demo_ready.sh` for the read-only readiness check. Set
-	`XAI_IDS_DEMO_HOSTS` to the monitor IP. Optionally set
-   `XAI_IDS_ATTACKER_IPS` and add those exact IPs to `XAI_IDS_DEMO_HOSTS`.
-   Keep any subnet in `XAI_IDS_CAPTURE_ALLOWLIST`, not in the demo-host list.
+2. Set `XAI_IDS_IOT_DEVICE_IPS` to a separate protected device's exact address
+   when applicable. For a monitor-laptop target, leave it empty; the current
+   interface address and subnet are discovered dynamically.
+3. Run `INTERFACE=wlp8s0 ./scripts/check_live_capture.sh` for interface,
+   target-visibility, and topology preflight, then run `./scripts/demo_ready.sh`.
+   The preflight does not initiate scans.
 
 #### Live demo rehearsal
 
-1. ARP sweep from the attacker laptop across the LAN:
+1. In an authorized lab, verify that an ARP host-discovery pattern from the
+   attacker laptop produces a **Rule | Live** alert labeled
+   **Possible host discovery (rule-based, ARP sweep)**, with sender IP/MAC and
+   counted local targets.
 
-```bash
-sudo nmap -sn -PR 192.168.1.0/24
-```
-
-Expected result: a live alert with **Rule | Live** and the text **Possible host discovery (rule-based, ARP sweep)** in the explanation, showing the sender IP/MAC and the number of distinct target IPs within the 2-second window.
-
-2. Port scan from the attacker laptop to the monitor laptop:
-
-```bash
-sudo nmap -sS -T4 -p 1-100 192.168.1.37
-```
-
-Expected result: a live alert with **Rule | Live** and the text **Possible port scan (rule-based)** in the explanation, showing the host and port counts.
+2. In an authorized lab, verify that a TCP port-scan pattern directed at a
+   configured protected IoT device produces a **Rule | Live** alert labeled
+   **Possible port scan (rule-based)**, identifying the protected host and
+   counted ports.
 
 3. Host discovery from the monitor laptop itself (unicast probes to other hosts):
 
@@ -448,35 +448,35 @@ Expected result: a live alert with **Rule | Live** and the text **Possible host 
 - If the rule does not fire, check that the BPF filter and allowlist still admit the scan traffic. On Wi‑Fi, unicast probes to other hosts are usually invisible to the monitor; only traffic addressed to the monitor or broadcast/ARP traffic is seen. The ARP-sweep rule is intentionally applied to ARP `who-has` requests even when the monitor is not the target, while the demo-host filter is intentionally not applied to those ARP probes.
 - Do not treat the rule alert as a trained-model detection; the rule is heuristic-only and the model/OOD guard remain untouched.
 
-#### Two-laptop hotspot demo
+#### Protected-device visibility and supported topologies
 
-On a phone hotspot in normal Wi-Fi client mode, the monitoring laptop may see
-unicast packets addressed to itself but not probes sent between other clients.
-For a port-scan rule alert, run the scan from the attacker laptop against the
-monitoring laptop (replace the target if its hotspot IP differs):
+A Wi-Fi client capture generally sees frames addressed to the monitor,
+broadcast, or multicast. It does not normally see unicast traffic exchanged
+between an attacker and a separate IoT device. The preflight and dashboard's
+**Capture diagnostics** count frames to/from each configured protected IP. If
+none are seen in ten seconds, they report **NOT VISIBLE** with likely causes.
+The preflight also reports ARP requests observed from a configured attacker
+IP. A neighbor-table entry shows Layer-2 adjacency only; it does not prove that
+unicast traffic is visible.
 
-```bash
-sudo nmap -sS -T4 -p 1-100 172.20.10.2
-```
+Choose and configure one supported topology:
 
-For host discovery across the subnet, run the probes on the monitoring laptop
-so its outbound packets are visible to its own capture:
+1. **IDS on the IoT device or a gateway it traffics through.** Configure the
+   capture interface on that device/gateway, set `XAI_IDS_IOT_DEVICE_IPS`, and
+   allow the protected host or its subnet.
+2. **Monitor laptop as gateway/hotspot.** Connect the IoT device through a
+   hotspot created by the monitor laptop, then configure the monitor interface,
+   protected IP, and allowed subnet. This project does not change network
+   settings.
+3. **Switch/router port mirror or Wi-Fi monitor-mode capture.** Configure the
+   mirror/monitor interface, protected IP, and allowed subnet. Hardware and
+   permissions may differ; preflight observes but does not enable monitor mode.
 
-```bash
-sudo nmap -sn --disable-arp-ping -PE -PS80,443 -T4 172.20.10.0/28
-```
-
-The sidebar's **Demo hosts only** filter and `XAI_IDS_CAPTURE_ALLOWLIST` are
-independent gates; each keeps a flow when either its source or destination
-matches the respective list. Keep demo hosts to the individual monitor IP and,
-optionally, configured attacker IPs; use `XAI_IDS_CAPTURE_ALLOWLIST` for a
-broader subnet. A monitor-origin sweep still passes demo-only filtering with
-just the monitor IP listed because each outgoing probe has the monitor as its
-source endpoint.
-Ensure any capture allowlist and BPF expression also admit that source and
-packet direction. Background traffic can cross the heuristic thresholds, so
-an idle period is not guaranteed to be completely silent and a rule alert is
-not proof of an attack.
+The preflight can suggest whether the protected target is visible, but cannot
+reliably distinguish these topologies. A visible frame proves only that some
+traffic was observed during that window. The IP host-discovery rule remains
+LAN-scoped; port-scan counts apply only to configured protected targets, and
+ARP sweep detection continues to inspect broadcast ARP requests.
 
 ### Service security configuration
 

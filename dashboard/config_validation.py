@@ -6,7 +6,11 @@ import math
 from typing import Any
 
 from config import LIVE_CONFIG_ERRORS
-from dashboard.traffic_safety import parse_demo_hosts, parse_networks
+from dashboard.traffic_safety import (
+    parse_demo_hosts,
+    parse_iot_device_ips,
+    parse_networks,
+)
 
 
 def validate_live_capture_settings(
@@ -21,6 +25,8 @@ def validate_live_capture_settings(
     capture_promiscuous: Any = False,
     demo_hosts_only: Any,
     demo_hosts: Any,
+    iot_device_ips: Any = "",
+    monitor_ip: Any = "",
     ood_threshold: Any,
     source_ip_windows: Any,
     source_window_packets: Any,
@@ -90,5 +96,18 @@ def validate_live_capture_settings(
     else:
         if demo_hosts_only and not parsed_demo_hosts:
             errors.append("Demo-hosts-only is enabled but no demo host IPs are configured")
+
+    try:
+        parse_iot_device_ips(iot_device_ips)
+    except (TypeError, ValueError) as exc:
+        errors.append(f"IoT device IPs must be individual IP addresses: {exc}")
+
+    if monitor_ip:
+        try:
+            parsed_monitor = parse_iot_device_ips(monitor_ip)
+            if len(parsed_monitor) != 1:
+                errors.append("Monitor IP must be one individual IP address")
+        except (TypeError, ValueError) as exc:
+            errors.append(f"Monitor IP must be an individual IP address: {exc}")
 
     return list(dict.fromkeys(errors))

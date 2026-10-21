@@ -21,6 +21,7 @@ load_env_file() {
             XAI_IDS_LIVE_CAPTURE_MODE|XAI_IDS_CAPTURE_INTERFACE|\
             XAI_IDS_CAPTURE_PROMISCUOUS|\
             XAI_IDS_MONITOR_IP|XAI_IDS_CAPTURE_ALLOWLIST|XAI_IDS_DEMO_HOSTS|\
+            XAI_IDS_IOT_DEVICE_IPS|\
             XAI_IDS_DEMO_HOSTS_ONLY|XAI_IDS_DROP_PUBLIC|XAI_IDS_OOD_THRESHOLD|\
             XAI_IDS_SCAN_DISTINCT_HOSTS|XAI_IDS_SCAN_DISTINCT_PORTS|\
             XAI_IDS_SCAN_WINDOW_SECONDS|XAI_IDS_SOURCE_ALERT_RATE_LIMIT|\
@@ -53,6 +54,7 @@ if [[ -z "$monitor_ip" ]] && command -v ip >/dev/null 2>&1; then
 fi
 monitor_ip="${monitor_ip:-<unknown>}"
 demo_hosts="${XAI_IDS_DEMO_HOSTS:-<none>}"
+iot_devices="${XAI_IDS_IOT_DEVICE_IPS:-}"
 demo_hosts_only="${XAI_IDS_DEMO_HOSTS_ONLY:-true}"
 drop_public="${XAI_IDS_DROP_PUBLIC:-true}"
 ood_threshold="${XAI_IDS_OOD_THRESHOLD:-0.10}"
@@ -67,6 +69,15 @@ printf 'Effective demo settings:\n'
 printf '  interface: %s\n' "$interface"
 printf '  monitor IP: %s\n' "$monitor_ip"
 printf '  demo hosts: %s\n' "$demo_hosts"
+printf '  protected IoT IPs: %s\n' "${iot_devices:-<none>}"
+if [[ -n "$iot_devices" ]]; then
+    protected_targets="$iot_devices"
+elif [[ "$demo_hosts" != "<none>" ]]; then
+    protected_targets="$demo_hosts"
+else
+    protected_targets="$monitor_ip (current monitor interface)"
+fi
+printf '  effective protected target(s): %s\n' "$protected_targets"
 printf '  demo-hosts-only: %s\n' "$demo_hosts_only"
 printf '  drop-public: %s\n' "$drop_public"
 printf '  OOD threshold: %s\n' "$ood_threshold"

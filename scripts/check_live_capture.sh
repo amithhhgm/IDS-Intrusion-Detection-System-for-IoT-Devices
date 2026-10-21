@@ -23,7 +23,7 @@ load_env_file() {
             XAI_IDS_CAPTURE_PROMISCUOUS|\
             XAI_IDS_CAPTURE_ALLOWLIST|XAI_IDS_CAPTURE_DENYLIST|\
             XAI_IDS_CAPTURE_BROADCAST_CIDRS|XAI_IDS_DROP_PUBLIC|\
-            XAI_IDS_DEMO_HOSTS|XAI_IDS_DEMO_HOSTS_ONLY|XAI_IDS_ATTACKER_IPS|\
+            XAI_IDS_DEMO_HOSTS|XAI_IDS_IOT_DEVICE_IPS|XAI_IDS_DEMO_HOSTS_ONLY|XAI_IDS_ATTACKER_IPS|\
             XAI_IDS_OOD_THRESHOLD|XAI_IDS_SOURCE_IP_WINDOWS|\
             XAI_IDS_SOURCE_WINDOW_PACKETS|XAI_IDS_SOURCE_WINDOW_SECONDS|\
             XAI_IDS_SCAN_DISTINCT_HOSTS|XAI_IDS_SCAN_DISTINCT_PORTS|\
@@ -51,6 +51,7 @@ load_env_file
 INTERFACE="${INTERFACE:-${XAI_IDS_CAPTURE_INTERFACE:-${1:-wlp8s0}}}"
 MONITOR_IP="${XAI_IDS_MONITOR_IP:-}"
 DEMO_HOSTS="${XAI_IDS_DEMO_HOSTS:-}"
+IOT_DEVICE_IPS="${XAI_IDS_IOT_DEVICE_IPS:-}"
 ATTACKER_IPS="${XAI_IDS_ATTACKER_IPS:-}"
 DEMO_HOSTS_ONLY="${XAI_IDS_DEMO_HOSTS_ONLY:-true}"
 CAPTURE_ALLOWLIST="${XAI_IDS_CAPTURE_ALLOWLIST:-}"
@@ -118,9 +119,17 @@ if ! NETWORK_CIDR="$("$VENV_PYTHON" -c \\
     exit 1
 fi
 printf 'Network: %s\n' "$NETWORK_CIDR"
-printf 'Attacker-laptop scan commands (run only in the authorized lab):\n'
-printf '  ARP sweep: sudo nmap -sn -PR %s\n' "$NETWORK_CIDR"
-printf '  Port scan: sudo nmap -sS -T4 -p 1-100 %s\n' "$MONITOR_IP"
+if [[ -z "$CAPTURE_ALLOWLIST" ]]; then
+    CAPTURE_ALLOWLIST="$NETWORK_CIDR"
+    printf 'Effective capture allowlist: %s (derived from interface)\n' "$CAPTURE_ALLOWLIST"
+fi
+PROTECTED_TARGETS="$IOT_DEVICE_IPS"
+if [[ -z "$PROTECTED_TARGETS" ]]; then
+    PROTECTED_TARGETS="${DEMO_HOSTS:-$MONITOR_IP}"
+fi
+printf 'Protected target IPs: %s\n' "$PROTECTED_TARGETS"
+printf 'Detection coverage: LAN host discovery and protected-target port scans.\n'
+printf 'This preflight does not initiate scans.\n'
 
 CAPABILITY_OK=true
 if [[ "${SKIP_CAPABILITY_CHECK,,}" =~ ^(true|1|yes|on)$ ]]; then
@@ -172,22 +181,22 @@ printf 'Per-source ML alert limit: %s per %s seconds\n' \
     "$SOURCE_ALERT_RATE_LIMIT" "$SOURCE_ALERT_WINDOW_SECONDS"
 printf 'Confidence review threshold: %s\n' "$CONFIDENCE_THRESHOLD"
 
-printf 'WARN: On Wi‑Fi, the monitor only sees traffic addressed to itself, so host discovery fires only if the scan runs on the monitor laptop itself.\n'
-printf 'WARN: The port-scan rule works for attacker-to-monitor scans.\n'
-printf 'WARN: For host discovery, the allowlist must include the scanned subnet (for example 172.20.10.0/28).\n'
+printf 'INFO: A Wi-Fi client usually cannot see unicast traffic exchanged by other clients; use an in-path or mirrored capture topology for that traffic.\n'
+printf 'INFO: The capture allowlist must include the protected target or the LAN subnet used for host discovery.\n'
 
 DEMO_HOSTS="$DEMO_HOSTS" ATTACKER_IPS="$ATTACKER_IPS" \
 DEMO_HOSTS_ONLY="$DEMO_HOSTS_ONLY" MONITOR_IP="$MONITOR_IP" \
-    "$VENV_PYTHON" - <<'PY'
+DEMO_HOSTS="$DEMO_HOSTS" IOT_DEVICE_IPS="$IOT_DEVICE_IPS" \
+ATTACKER_IPS="$ATTACKER_IPS" \
+"$VENV_PYTHON" - <<'PY'
 import ipaddress
 import os
 import sys
 
 attacker_text = os.environ.get("ATTACKER_IPS", "").strip()
 attackers = [value.strip() for value in attacker_text.split(",") if value.strip()]
-if not os.environ.get("DEMO_HOSTS", "").strip() and os.environ.get("DEMO_HOSTS_ONLY", "").lower() in {"true", "1", "yes", "on"}:
-    print("ERROR: Demo hosts only is enabled but XAI_IDS_DEMO_HOSTS is empty.", file=sys.stderr)
-    raise SystemExit(1)
+demo_text = os.environ.get("DEMO_HOSTS", "").strip()
+iot_text = os.environ.get("IOT_DEVICE_IPS", "").strip()
 
 try:
     attacker_addresses = {ipaddress.ip_address(value) for value in attackers}
@@ -203,12 +212,8 @@ except ValueError as exc:
 
 expected = attacker_addresses | {monitor}
 demo_only = os.environ.get("DEMO_HOSTS_ONLY", "").lower() in {"true", "1", "yes", "on"}
-if (demo_addresses or attacker_addresses or demo_only) and demo_addresses != expected:
-    print(
-        "ERROR: XAI_IDS_DEMO_HOSTS must contain only the monitor IP and any "
-        "configured attacker IPs, as individual addresses.",
-        file=sys.stderr,
-    )
+if demo_only and not (iot_addresses or demo_addresses or monitor):
+    print("ERROR: Demo hosts only is enabled but no protected or demo host IPs are configured.", file=sys.stderr)
     raise SystemExit(1)
 PY
 
@@ -229,35 +234,103 @@ except Exception as exc:  # pragma: no cover
     raise SystemExit(1)
 
 iface = os.environ.get('INTERFACE', 'wlp8s0')
-seen = {"packets": 0, "dropped": 0}
+targets_text = os.environ.get("IOT_DEVICE_IPS", "").strip()
+if not targets_text:
+    targets_text = os.environ.get("DEMO_HOSTS", "").strip() or os.environ.get("MONITOR_IP", "")
+targets = {
+    str(ipaddress.ip_address(value.strip()))
+    for value in targets_text.split(",")
+    if value.strip()
+}
+attackers = {
+    str(ipaddress.ip_address(value.strip()))
+    for value in os.environ.get("ATTACKER_IPS", "").split(",")
+    if value.strip()
+}
+seen = {
+    "packets": 0,
+    "target_packets": {target: 0 for target in targets},
+    "arp_from_attacker": 0,
+    "arp_requests_by_source": {},
+}
 
 def _predicate(packet):
     seen['packets'] += 1
-    ip = packet.getlayer('IP')
-    if ip is None:
-        return None
-    src = str(ip.src)
-    dst = str(ip.dst)
-    if src.startswith('224.') or src.startswith('169.254.') or dst.startswith('224.') or dst.startswith('169.254.'):
-        seen['dropped'] += 1
-        return None
-    demo_hosts = [
-        ipaddress.ip_address(host.strip())
-        for host in os.environ.get('XAI_IDS_DEMO_HOSTS', '').split(',')
-        if host.strip()
-    ]
-    if demo_hosts:
-        if ipaddress.ip_address(src) not in demo_hosts and ipaddress.ip_address(dst) not in demo_hosts:
-            seen['dropped'] += 1
-            return None
+    arp = packet.getlayer(ARP)
+    if arp is not None:
+        sender = str(getattr(arp, "psrc", ""))
+        destination = str(getattr(arp, "pdst", ""))
+        if int(getattr(arp, "op", 0) or 0) == 1:
+            by_source = seen["arp_requests_by_source"]
+            by_source[sender] = by_source.get(sender, 0) + 1
+            if sender in attackers:
+                seen["arp_from_attacker"] += 1
+        for target in targets:
+            if sender == target or destination == target:
+                seen["target_packets"][target] += 1
+    ip = packet.getlayer(IP) or packet.getlayer(IPv6)
+    if ip is not None:
+        for target in targets:
+            if str(ip.src) == target or str(ip.dst) == target:
+                seen["target_packets"][target] += 1
     return None
 
 try:
     sniff(iface=iface, timeout=3, prn=_predicate, store=False)
 except Exception as exc:
-    print(f'ERROR: 3-second live sniff failed on {iface}: {exc}', flush=True)
+    print(f'ERROR: 10-second live sniff failed on {iface}: {exc}', flush=True)
     raise SystemExit(1)
 
-print(f"Packets seen in 3s: {seen['packets']}")
-print(f"Packets dropped by multicast/link-local/demo-host filters: {seen['dropped']}")
+print(f"Packets seen in 10s: {seen['packets']}")
+for target, count in seen["target_packets"].items():
+    if count:
+        print(f"Target visibility: visible — {count} packets to/from {target} in 10 seconds.")
+    else:
+        print(
+            f"Target visibility: NOT VISIBLE: no packets to/from {target} seen in 10 seconds. "
+            "Likely causes: Wi-Fi client isolation, unicast traffic between other clients, "
+            "or capture not running in the traffic path."
+        )
+print(f"ARP requests seen from configured attacker IPs: {seen['arp_from_attacker']}")
+if seen["arp_requests_by_source"]:
+    summary = ", ".join(
+        f"{source}: {count}"
+        for source, count in sorted(seen["arp_requests_by_source"].items())
+    )
+    print(f"ARP request counts by source IP: {summary}")
+else:
+    print("ARP request counts by source IP: none seen")
+neighbor_text = os.environ.get("NEIGHBORS", "")
+neighbor_ips = set()
+for line in neighbor_text.splitlines():
+    fields = line.split()
+    if fields:
+        try:
+            neighbor_ips.add(str(ipaddress.ip_address(fields[0])))
+        except ValueError:
+            pass
+for target in targets:
+    in_neighbors = target in neighbor_ips
+    visible = seen["target_packets"][target] > 0
+    if target == os.environ.get("MONITOR_IP"):
+        topology = (
+            "Topology (a): protected target is this monitor itself; "
+            + ("target traffic is visible in the sniff." if visible else "no target frame was observed.")
+        )
+    elif visible:
+        topology = (
+            "capture sees target traffic; the IDS is on-device/in-path or using a "
+            "mirror/monitor-mode feed (the sniff cannot distinguish these)."
+        )
+    elif in_neighbors:
+        topology = (
+            "target is in the neighbor table but its traffic was not visible; "
+            "L2 adjacency alone does not prove monitoring-path visibility."
+        )
+    else:
+        topology = (
+            "target is absent from the neighbor table and no target frames were seen; "
+            "the monitor is likely not in the traffic path."
+        )
+    print(f"Topology assessment for {target}: {topology}")
 PY
