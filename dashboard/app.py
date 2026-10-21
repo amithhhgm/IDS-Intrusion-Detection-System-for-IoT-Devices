@@ -60,10 +60,10 @@ from dashboard.production import (
     make_alert_id,
     persist_alert,
     publish_capture_status,
+    update_alert_correlation,
 )
 from dashboard.rule_alerts import (
     add_evidence_fields,
-    correlate_rule_alert,
     group_alerts_for_display,
     non_technical_rule_summary,
     rule_target_details,
@@ -442,6 +442,7 @@ def make_rule_alert(rule: dict) -> dict:
         "first_seen": datetime.fromtimestamp(first_seen).strftime("%H:%M:%S.%f")[:12],
         "last_seen": datetime.fromtimestamp(last_seen).strftime("%H:%M:%S.%f")[:12],
         "source_ip": rule["source_ip"],
+        "source_mac": rule.get("source_mac"),
         "dest_ip": rule["dest_ip"],
         "label": -2,
         "class_name": rule["alert_type"],
@@ -466,6 +467,8 @@ def make_rule_alert(rule: dict) -> dict:
         "scanned_range": rule.get("scanned_range"),
         "port_sample": rule.get("port_sample", []),
         "protocol_mix": rule.get("protocol_mix", "Unknown"),
+        "correlation_id": rule.get("correlation_id"),
+        "correlated_alert_ids": rule.get("correlated_alert_ids", []),
         "explanation": explanation,
         "repeat_count": 1,
         "cooldown_seconds": LIVE_SCAN_WINDOW_SECONDS,
@@ -1338,12 +1341,24 @@ def main():
                 continue
             alert.setdefault("alert_id", make_alert_id())
             if alert.get("rule_alert"):
-                related_alerts = correlate_rule_alert(
-                    alert,
-                    st.session_state["alerts"],
-                )
-                for related_alert in related_alerts:
-                    persist_alert(related_alert, ROOT / "logs" / "alerts.sqlite")
+                related_ids = set(alert.get("correlated_alert_ids") or ())
+                for related_alert in st.session_state["alerts"]:
+                    if related_alert.get("alert_id") in related_ids:
+                        related_alert["correlation_id"] = alert.get("correlation_id")
+                        if alert.get("severity") == "Critical":
+                            related_alert["severity"] = "Critical"
+                        persist_alert(related_alert, ROOT / "logs" / "alerts.sqlite")
+                for related_id in related_ids:
+                    update_alert_correlation(
+                        related_id,
+                        alert["correlation_id"],
+                        ROOT / "logs" / "alerts.sqlite",
+                        severity=(
+                            "Critical"
+                            if alert.get("severity") == "Critical"
+                            else None
+                        ),
+                    )
             if alert.get("live_capture") and rate_limit_ml_alert(
                 alert, recent_source_alerts
             ):
@@ -1375,6 +1390,24 @@ def main():
                 "alert recorded",
                 extra={"event": "alert_recorded", "alert_id": alert["alert_id"]},
             )
+        active_capture = st.session_state.get("live_capture")
+        if active_capture is not None:
+            shared_rule_alerts = {
+                item.get("alert_id"): item
+                for item in active_capture.rule_alert_history
+            }
+            for existing_alert in st.session_state["alerts"]:
+                shared_alert = shared_rule_alerts.get(existing_alert.get("alert_id"))
+                if (
+                    shared_alert
+                    and shared_alert.get("correlation_id")
+                    and existing_alert.get("correlation_id")
+                    != shared_alert["correlation_id"]
+                ):
+                    existing_alert["correlation_id"] = shared_alert["correlation_id"]
+                    if shared_alert.get("severity") == "Critical":
+                        existing_alert["severity"] = "Critical"
+                    persist_alert(existing_alert, ROOT / "logs" / "alerts.sqlite")
         if len(st.session_state["alerts"]) > max_alerts:
             st.session_state["alerts"] = st.session_state["alerts"][-max_alerts:]
         if st.session_state.get("live_capture") is not None:

@@ -88,6 +88,18 @@ def test_correlates_different_rules_from_same_sender_within_five_minutes():
     assert grouped[0]["alerts"] == [first, second]
 
 
+def test_arp_rule_correlates_by_sender_mac_when_ip_changed():
+    first = fake_rule("172.20.10.4", "ARP sweep", 100)
+    first["source_mac"] = "00:11:22:33:44:55"
+    second = fake_rule("172.20.10.9", "ARP sweep", 150)
+    second["source_mac"] = "00:11:22:33:44:55"
+
+    related = correlate_rule_alert(second, [first])
+
+    assert related == [first]
+    assert first["correlation_id"] == second["correlation_id"]
+
+
 @pytest.mark.parametrize(
     ("second_source", "second_timestamp", "correlates"),
     [

@@ -69,6 +69,16 @@ def _distinct_rule_types(alerts: list[dict[str, Any]]) -> bool:
     return len({str(alert.get("class_name", alert.get("alert_type", ""))) for alert in alerts}) > 1
 
 
+def _same_rule_sender(previous: dict[str, Any], current: dict[str, Any]) -> bool:
+    previous_ip = previous.get("source_ip")
+    current_ip = current.get("source_ip")
+    if previous_ip and current_ip and previous_ip == current_ip:
+        return True
+    previous_mac = previous.get("source_mac")
+    current_mac = current.get("source_mac")
+    return bool(previous_mac and current_mac and previous_mac == current_mac)
+
+
 def correlate_rule_alert(
     alert: dict[str, Any],
     history: list[dict[str, Any]],
@@ -81,20 +91,29 @@ def correlate_rule_alert(
         previous
         for previous in history
         if previous.get("rule_alert")
-        and previous.get("source_ip") == alert.get("source_ip")
+        and _same_rule_sender(previous, alert)
         and (previous_time := _event_time(previous)) is not None
         and abs(current_time - previous_time) <= RULE_CORRELATION_SECONDS
     ]
-    if not related or not _distinct_rule_types([*related, alert]):
+    if not related:
         return []
 
+    old_ids = {
+        str(previous["correlation_id"])
+        for previous in related
+        if previous.get("correlation_id")
+    }
     correlation_id = next(
         (previous.get("correlation_id") for previous in related if previous.get("correlation_id")),
         None,
     ) or uuid.uuid4().hex
     alert["correlation_id"] = correlation_id
-    for previous in related:
-        previous["correlation_id"] = correlation_id
+    for previous in history:
+        if (
+            previous in related
+            or previous.get("correlation_id") in old_ids
+        ):
+            previous["correlation_id"] = correlation_id
 
     severity_related = [
         previous

@@ -143,6 +143,39 @@ def test_protected_target_is_retained_in_alert_exports_and_withheld_audit(tmp_pa
     assert json.loads(audit_path.read_text())["protected_target_ip"] == "192.0.2.20"
 
 
+def test_correlated_sender_mac_and_incident_id_are_exported(tmp_path):
+    from dashboard.production import (
+        ALERT_EXPORT_FIELDS,
+        export_alerts,
+        load_alerts,
+        persist_alert,
+        update_alert_correlation,
+    )
+
+    database = tmp_path / "alerts.sqlite"
+    persist_alert(
+        {
+            "alert_id": "arp-alert",
+            "timestamp": "12:00:00",
+            "source_ip": "192.0.2.10",
+            "source_mac": "00:11:22:33:44:55",
+            "dest_ip": "multiple hosts",
+            "label": -2,
+            "class_name": "ARP sweep",
+            "confidence": None,
+        },
+        database,
+    )
+
+    assert update_alert_correlation("arp-alert", "incident-1", database)
+    assert not update_alert_correlation("arp-alert", "incident-1", database)
+    stored = load_alerts(database)[0]
+    assert stored["source_mac"] == "00:11:22:33:44:55"
+    assert stored["correlation_id"] == "incident-1"
+    assert {"source_mac", "correlation_id"} <= set(ALERT_EXPORT_FIELDS)
+    assert '"correlation_id": "incident-1"' in export_alerts(database, "json")
+
+
 def test_withheld_audit_rotates_and_excludes_payloads(tmp_path):
     import json
 

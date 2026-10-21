@@ -698,9 +698,10 @@ Neither option is enabled automatically by the launcher.
   evidence, MITRE ATT&CK references (T1018 for remote system discovery and
   T1046 for network service discovery), and an advisory next step. These are
   contextual mappings, not proof of intent.
-- Different rule alerts from one sender within five minutes are correlated
-  into one live reconnaissance incident card; the individual events remain
-  separate in alert storage and exports. Repeated near-duplicate events are
+- Rule alerts from one sender IP (or the same ARP sender MAC) within five
+  minutes share a correlation ID across browser sessions and are grouped into
+  one live reconnaissance incident card; individual events remain separate in
+  alert storage and exports. Repeated near-duplicate events are
   presented with first/last-seen times and a repeat count. Correlation and
   presentation do not change rule detection thresholds.
 

@@ -26,6 +26,11 @@ from typing import Any, Callable, Optional
 import numpy as np
 
 from data.schema import FEATURE_NAMES
+from dashboard.rule_alerts import (
+    add_evidence_fields,
+    correlate_rule_alert,
+    rule_severity,
+)
 
 logger = logging.getLogger(__name__)
 MAX_PACKETS_PER_FLOW = 10_000
@@ -778,6 +783,7 @@ class ScanHeuristic:
                 "first_seen": first_seen,
                 "last_seen": last_seen,
                 "source_ip": sender_ip,
+                "source_mac": sender_mac,
                 "dest_ip": sender_mac,
                 "alert_type": "Possible host discovery (rule-based, ARP sweep)",
                 "distinct_count": len(distinct_targets),
@@ -960,6 +966,7 @@ class LivePacketCapture:
         self._processing_error_logged = False
         self.completed: deque[Flow] = deque(maxlen=MAX_CAPTURE_QUEUE)
         self.rule_alerts: deque[dict] = deque(maxlen=MAX_RULE_ALERT_QUEUE)
+        self.rule_alert_history: deque[dict] = deque(maxlen=MAX_RULE_ALERT_QUEUE)
 
     def start(self) -> None:
         if self.running:
@@ -1327,7 +1334,29 @@ class LivePacketCapture:
 
     def _queue_rule_alert(self, alert: dict) -> None:
         alert.setdefault("alert_id", uuid.uuid4().hex)
+        alert["rule_alert"] = True
+        alert["class_name"] = alert.get("alert_type", "Rule alert")
+        alert["timestamp_epoch"] = alert.get("timestamp")
+        add_evidence_fields(alert)
+        alert["severity"] = rule_severity(alert["evidence_band"])
         with self._lock:
+            timestamp = float(alert.get("timestamp") or time.time())
+            cutoff = timestamp - 5 * 60
+            while (
+                self.rule_alert_history
+                and float(self.rule_alert_history[0].get("timestamp") or 0) < cutoff
+            ):
+                self.rule_alert_history.popleft()
+            related = correlate_rule_alert(
+                alert,
+                list(self.rule_alert_history),
+            )
+            alert["correlated_alert_ids"] = [
+                item["alert_id"]
+                for item in related
+                if item.get("alert_id")
+            ]
+            self.rule_alert_history.append(alert)
             if len(self.rule_alerts) == self.rule_alerts.maxlen:
                 self.metrics["rule_alerts_dropped_queue"] += 1
             self.rule_alerts.append(alert)

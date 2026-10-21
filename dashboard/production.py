@@ -27,6 +27,7 @@ ALERT_EXPORT_FIELDS = (
     "alert_id",
     "timestamp",
     "source_ip",
+    "source_mac",
     "dest_ip",
     "label",
     "class_name",
@@ -173,6 +174,35 @@ def persist_alert(
             """,
             (retention_limit,),
         )
+
+
+def update_alert_correlation(
+    alert_id: str,
+    correlation_id: str,
+    database_path: Path,
+    *,
+    severity: str | None = None,
+) -> bool:
+    """Update correlation metadata on an already-persisted alert."""
+    with _db_lock, _connect(database_path) as connection:
+        row = connection.execute(
+            "SELECT alert_json FROM alerts WHERE alert_id = ?",
+            (alert_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        alert = json.loads(row[0])
+        changed = alert.get("correlation_id") != correlation_id
+        alert["correlation_id"] = correlation_id
+        if severity is not None and alert.get("severity") != severity:
+            alert["severity"] = severity
+            changed = True
+        if changed:
+            connection.execute(
+                "UPDATE alerts SET alert_json = ? WHERE alert_id = ?",
+                (json.dumps(alert, sort_keys=True, allow_nan=False), alert_id),
+            )
+        return changed
 
 
 def load_alerts(database_path: Path, *, limit: int = ALERT_RETENTION_LIMIT) -> list[dict[str, Any]]:

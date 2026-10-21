@@ -496,6 +496,46 @@ def test_arp_who_has_sweep_triggers_after_six_distinct_targets():
     assert "No block recommendation" in emitted["explanation"]
 
 
+def test_capture_correlates_arp_sweep_then_port_scan_from_same_sender():
+    from scapy.all import ARP, Ether, IP, TCP
+
+    capture = LivePacketCapture(
+        interface="lo",
+        scan_distinct_hosts=5,
+        scan_distinct_ports=10,
+        scan_window_seconds=2.0,
+        scan_allowlist=LAN_ALLOWLIST,
+        protected_targets=("172.20.10.2",),
+    )
+    capture.arp_allowlist = LAN_ALLOWLIST
+    sender_mac = "00:11:22:33:44:55"
+    for index in range(5):
+        request = Ether(src=sender_mac) / ARP(
+            op=1,
+            hwsrc=sender_mac,
+            psrc="172.20.10.4",
+            pdst=f"172.20.10.{20 + index}",
+        )
+        request.time = index * 0.1
+        capture._on_packet(request)
+
+    for index in range(10):
+        probe = Ether() / IP(
+            src="172.20.10.4", dst="172.20.10.2"
+        ) / TCP(sport=50000, dport=1000 + index, flags="S")
+        probe.time = 1.0 + index * 0.05
+        capture._on_packet(probe)
+
+    alerts = capture.poll_rule_alerts()
+    assert [item["alert_type"] for item in alerts] == [
+        "Possible host discovery (rule-based, ARP sweep)",
+        "Possible port scan (rule-based)",
+    ]
+    assert alerts[0]["source_mac"] == sender_mac
+    assert alerts[0]["correlation_id"] == alerts[1]["correlation_id"]
+    assert alerts[1]["correlated_alert_ids"] == [alerts[0]["alert_id"]]
+
+
 def test_ip_host_discovery_ignores_public_destinations():
     from scapy.all import Ether, IP, TCP
 
