@@ -86,6 +86,12 @@ fi
 IPV4_ADDRESS="${IPV4_LINE%/*}"
 IPV4_SUBNET="${IPV4_LINE#*/}"
 
+if [[ -n "$MONITOR_IP" && "$MONITOR_IP" != "$IPV4_ADDRESS" ]]; then
+    printf 'ERROR: configured monitor IP does not match the IPv4 address on capture interface %s.\n' \\
+        "$INTERFACE" >&2
+    exit 1
+fi
+
 printf 'Interface: %s\n' "$INTERFACE"
 printf 'IPv4: %s\n' "$IPV4_ADDRESS"
 printf 'Subnet: %s/%s\n' "$IPV4_ADDRESS" "$IPV4_SUBNET"
@@ -104,6 +110,17 @@ if [[ -z "$VENV_PYTHON" || ! -x "$VENV_PYTHON" ]]; then
 fi
 printf 'Interpreter used: %s\n' "$VENV_PYTHON"
 RESOLVED_VENV_PYTHON="$(readlink -f "$VENV_PYTHON")"
+if ! NETWORK_CIDR="$("$VENV_PYTHON" -c \\
+    'import ipaddress, sys; print(ipaddress.ip_interface(sys.argv[1]).network)' \\
+    "$IPV4_LINE" 2>/dev/null)"; then
+    printf 'ERROR: could not determine the IPv4 subnet for capture interface %s.\n' \\
+        "$INTERFACE" >&2
+    exit 1
+fi
+printf 'Network: %s\n' "$NETWORK_CIDR"
+printf 'Attacker-laptop scan commands (run only in the authorized lab):\n'
+printf '  ARP sweep: sudo nmap -sn -PR %s\n' "$NETWORK_CIDR"
+printf '  Port scan: sudo nmap -sS -T4 -p 1-100 %s\n' "$MONITOR_IP"
 
 CAPABILITY_OK=true
 if [[ "${SKIP_CAPABILITY_CHECK,,}" =~ ^(true|1|yes|on)$ ]]; then

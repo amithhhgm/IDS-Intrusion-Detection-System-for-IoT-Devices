@@ -31,6 +31,37 @@ def test_live_capture_script_uses_venv_python():
     assert "/venv/bin/python" in result.stdout
     assert "ERROR: Scapy is unavailable" not in result.stdout
     assert "ERROR: Demo hosts only is enabled" not in result.stdout
+    assert "Network: 127.0.0.0/8" in result.stdout
+    assert (
+        "ARP sweep: sudo nmap -sn -PR 127.0.0.0/8"
+        in result.stdout
+    )
+    assert (
+        "Port scan: sudo nmap -sS -T4 -p 1-100 127.0.0.1"
+        in result.stdout
+    )
+
+
+def test_live_capture_preflight_fails_with_one_line_on_monitor_ip_mismatch():
+    env = os.environ.copy()
+    env["INTERFACE"] = "lo"
+    env["XAI_IDS_MONITOR_IP"] = "192.0.2.99"
+    env["XAI_IDS_SKIP_CAPABILITY_CHECK"] = "true"
+
+    result = subprocess.run(
+        ["bash", str(SCRIPT)],
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    assert result.stdout == ""
+    assert result.stderr.splitlines() == [
+        "ERROR: configured monitor IP does not match the IPv4 address on capture interface lo."
+    ]
 
 
 def test_live_capture_script_requires_demo_hosts_when_demo_only_requested():
