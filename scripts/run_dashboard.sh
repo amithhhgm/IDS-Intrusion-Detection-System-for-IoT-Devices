@@ -5,34 +5,6 @@ ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 printf 'Readiness check: scripts/demo_ready.sh | capture cleanup: scripts/revoke_capture.sh\n' >&2
 
-is_weak_password_hash() {
-    case "${1,,}" in
-        e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855|\
-        5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8|\
-        8c6976e5b5410415bde908bd4dee15dfb167a9c873fc4bb8a81f6f2ab448a918|\
-        240be518fabd2724ddb6f04eeb1da5967448d7e831c08c8fa822809f74c720a9|\
-        2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b|\
-        66cd9688a2ae068244ea01e70f0e230f5623b7fa4cdecb65070a09ec06452262)
-            return 0
-            ;;
-        *) return 1 ;;
-    esac
-}
-
-validate_dashboard_password() {
-    local password_value="$1"
-    local digest
-    if (( ${#password_value} < 12 )); then
-        printf '%s\n' 'Dashboard password must be at least 12 characters.' >&2
-        return 1
-    fi
-    digest="$(printf '%s' "$password_value" | sha256sum | cut -d ' ' -f 1)"
-    if is_weak_password_hash "$digest"; then
-        printf '%s\n' 'A weak or default dashboard password is not allowed.' >&2
-        return 1
-    fi
-}
-
 load_env_file() {
     local env_file="$ROOT_DIR/.env"
     [[ -f "$env_file" ]] || return 0
@@ -47,7 +19,8 @@ load_env_file() {
         local key="${BASH_REMATCH[1]}"
         local value="${BASH_REMATCH[2]}"
         case "$key" in
-            XAI_IDS_DASHBOARD_PASSWORD_HASH|XAI_IDS_LIVE_CAPTURE_MODE|\
+            CAPTURE_INTERFACE|MONITOR_IP|ATTACKER_IPS|DEMO_HOSTS|CAPTURE_ALLOWLIST|\
+            XAI_IDS_LIVE_CAPTURE_MODE|\
             XAI_IDS_CAPTURE_INTERFACE|XAI_IDS_MONITOR_IP|XAI_IDS_CAPTURE_BPF|\
             XAI_IDS_CAPTURE_PROMISCUOUS|\
             XAI_IDS_CAPTURE_ALLOWLIST|XAI_IDS_CAPTURE_DENYLIST|\
@@ -57,7 +30,16 @@ load_env_file() {
             XAI_IDS_SOURCE_WINDOW_PACKETS|XAI_IDS_SOURCE_WINDOW_SECONDS|\
             XAI_IDS_SCAN_DISTINCT_HOSTS|XAI_IDS_SCAN_DISTINCT_PORTS|\
             XAI_IDS_SCAN_WINDOW_SECONDS|XAI_IDS_SOURCE_ALERT_RATE_LIMIT|\
+            XAI_IDS_BRUTE_FORCE_THRESHOLD|XAI_IDS_BRUTE_FORCE_WINDOW_SECONDS|\
+            XAI_IDS_FLOOD_THRESHOLD|XAI_IDS_FLOOD_WINDOW_SECONDS|\
+            XAI_IDS_FLOOD_SOURCE_THRESHOLD|XAI_IDS_SLOWLORIS_THRESHOLD|\
+            XAI_IDS_SLOWLORIS_WINDOW_SECONDS|XAI_IDS_SLOWLORIS_MIN_OPEN_SECONDS|\
+            XAI_IDS_ARP_SPOOF_THRESHOLD|XAI_IDS_ARP_SPOOF_WINDOW_SECONDS|\
+            XAI_IDS_VULNERABILITY_SCAN_THRESHOLD|\
+            XAI_IDS_VULNERABILITY_SCAN_WINDOW_SECONDS|XAI_IDS_OS_SCAN_THRESHOLD|\
             XAI_IDS_SOURCE_ALERT_WINDOW_SECONDS|XAI_IDS_CAPTURE_STALL_SECONDS|\
+            XAI_IDS_CAPTURE_MAX_RESTARTS|\
+            XAI_IDS_LIVE_MODEL_PATH|\
             XAI_IDS_CONFIDENCE_THRESHOLD) ;;
             *) continue ;;
         esac
@@ -75,84 +57,14 @@ load_env_file() {
     done < "$env_file"
 }
 
-reset_password=0
-for arg in "$@"; do
-    case "$arg" in
-        --reset-password) reset_password=1 ;;
-        *)
-            printf 'Usage: %s [--reset-password]\n' "$0" >&2
-            exit 2
-            ;;
-    esac
-done
-
-if [[ "$reset_password" -eq 1 && ! -t 0 ]]; then
-    printf '%s\n' '--reset-password requires an interactive terminal.' >&2
-    exit 1
-fi
-
-if [[ "$reset_password" -eq 1 ]]; then
-    if [[ -n "${XAI_IDS_DASHBOARD_PASSWORD_HASH:-}" ]]; then
-        printf '%s\n' \
-            'Warning: exported XAI_IDS_DASHBOARD_PASSWORD_HASH overrides .env. Run `unset XAI_IDS_DASHBOARD_PASSWORD_HASH` in this shell before future launches.' \
-            >&2
-    fi
-
-    reset_tmp=""
-    cleanup_reset() {
-        if [[ -n "${reset_tmp:-}" && -e "$reset_tmp" ]]; then
-            rm -f -- "$reset_tmp"
-        fi
-        unset password confirmation password_hash reset_tmp
-    }
-    trap cleanup_reset EXIT
-
-    if ! IFS= read -r -s -p 'New dashboard password: ' password; then
-        printf '\nCould not read the password.\n' >&2
-        exit 1
-    fi
-    printf '\n' >&2
-    if ! IFS= read -r -s -p 'Confirm dashboard password: ' confirmation; then
-        printf '\nCould not read the confirmation.\n' >&2
-        exit 1
-    fi
-    printf '\n' >&2
-    if [[ -z "$password" || -z "$confirmation" ]]; then
-        printf '%s\n' 'Password and confirmation must not be empty.' >&2
-        exit 1
-    fi
-    if [[ "$password" != "$confirmation" ]]; then
-        printf '%s\n' 'Passwords do not match; .env was not changed.' >&2
-        exit 1
-    fi
-    validate_dashboard_password "$password" || exit 1
-
-    password_hash="$(printf '%s' "$password" | sha256sum | cut -d ' ' -f 1)"
-    unset password confirmation
-
-    reset_tmp="$(mktemp "$ROOT_DIR/.env.XXXXXX")"
-    chmod 600 "$reset_tmp"
-    if [[ -f .env ]]; then
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?XAI_IDS_DASHBOARD_PASSWORD_HASH[[:space:]]*= ]]; then
-                continue
-            fi
-            printf '%s\n' "$line" >> "$reset_tmp"
-        done < .env
-    fi
-    printf 'XAI_IDS_DASHBOARD_PASSWORD_HASH=%s\n' "$password_hash" >> "$reset_tmp"
-    chmod 600 "$reset_tmp"
-    mv -- "$reset_tmp" .env
-    reset_tmp=""
-    chmod 600 .env
-    export XAI_IDS_DASHBOARD_PASSWORD_HASH="$password_hash"
-    unset password_hash
-    printf '%s\n' 'Dashboard password hash updated in .env.' >&2
+if (($# > 0)); then
+    printf 'Usage: %s\n' "$0" >&2
+    exit 2
 fi
 
 print_live_capture_status() {
-    local capture_interface="${XAI_IDS_CAPTURE_INTERFACE:-wlp8s0}"
-    local demo_hosts="${XAI_IDS_DEMO_HOSTS:-}"
+    local capture_interface="${CAPTURE_INTERFACE:-${XAI_IDS_CAPTURE_INTERFACE:-wlp8s0}}"
+    local demo_hosts="${DEMO_HOSTS:-${XAI_IDS_DEMO_HOSTS:-}}"
     local demo_hosts_only="${XAI_IDS_DEMO_HOSTS_ONLY:-true}"
     local drop_public="${XAI_IDS_DROP_PUBLIC:-true}"
     local ood_threshold="${XAI_IDS_OOD_THRESHOLD:-0.10}"
@@ -180,40 +92,44 @@ print_live_capture_status() {
 }
 
 load_env_file
-
-if [[ -n "${XAI_IDS_DASHBOARD_PASSWORD_HASH:-}" ]]; then
-    if [[ ! "$XAI_IDS_DASHBOARD_PASSWORD_HASH" =~ ^[[:xdigit:]]{64}$ ]]; then
-        printf '%s\n' 'Dashboard password hash must be a 64-character SHA-256 hex digest.' >&2
-        exit 1
+unset XAI_IDS_DASHBOARD_PASSWORD_HASH
+capture_interface="${CAPTURE_INTERFACE:-${XAI_IDS_CAPTURE_INTERFACE:-wlp8s0}}"
+ipv4_line="$(ip -4 -o addr show dev "$capture_interface" 2>/dev/null | awk 'NR == 1 {print $4}' || true)"
+if [[ -n "$ipv4_line" ]]; then
+    resolver_python="$ROOT_DIR/venv/bin/python"
+    [[ -x "$resolver_python" ]] || resolver_python="$(command -v python3 || command -v python)"
+    detected_ip="${ipv4_line%/*}"
+    detected_network="$("$resolver_python" -c \
+        'import ipaddress,sys; print(ipaddress.ip_interface(sys.argv[1]).network)' \
+        "$ipv4_line")"
+    if [[ -z "${XAI_IDS_MONITOR_IP:-}" ]]; then
+        export XAI_IDS_MONITOR_IP="$detected_ip"
+    elif [[ "$XAI_IDS_MONITOR_IP" != "$detected_ip" ]]; then
+        printf 'WARNING: XAI_IDS_MONITOR_IP=%s is stale; using detected %s for this run.\n' \
+            "$XAI_IDS_MONITOR_IP" "$detected_ip" >&2
+        export XAI_IDS_MONITOR_IP="$detected_ip"
     fi
-    if is_weak_password_hash "$XAI_IDS_DASHBOARD_PASSWORD_HASH"; then
-        printf '%s\n' 'A weak or default dashboard password hash is not allowed.' >&2
-        exit 1
+    if [[ -z "${XAI_IDS_CAPTURE_ALLOWLIST:-}" ]]; then
+        export XAI_IDS_CAPTURE_ALLOWLIST="$detected_network"
+    else
+        if ! "$resolver_python" - "$XAI_IDS_CAPTURE_ALLOWLIST" "$detected_ip" <<'PY'
+import ipaddress, sys
+networks = [ipaddress.ip_network(item.strip(), strict=False) for item in sys.argv[1].split(",") if item.strip()]
+raise SystemExit(0 if any(ipaddress.ip_address(sys.argv[2]) in network for network in networks) else 1)
+PY
+        then
+            printf 'WARNING: XAI_IDS_CAPTURE_ALLOWLIST=%s is stale; using detected %s for this run.\n' \
+                "$XAI_IDS_CAPTURE_ALLOWLIST" "$detected_network" >&2
+            export XAI_IDS_CAPTURE_ALLOWLIST="$detected_network"
+        fi
     fi
 fi
+printf '%s\n' \
+    'WARNING: Dashboard login is disabled. Restrict network access to trusted users.' \
+    >&2
 
 if [[ "${XAI_IDS_PRINT_LIVE_CAPTURE_STATUS:-0}" =~ ^(1|true|yes|on)$ ]]; then
     print_live_capture_status
-fi
-
-if [[ -z "${XAI_IDS_DASHBOARD_PASSWORD_HASH:-}" ]]; then
-    if [[ -t 0 ]]; then
-        IFS= read -r -s -p 'Dashboard password: ' password
-        printf '\n' >&2
-        if [[ -z "$password" ]]; then
-            printf 'Dashboard password cannot be empty.\n' >&2
-            exit 1
-        fi
-        validate_dashboard_password "$password" || exit 1
-        XAI_IDS_DASHBOARD_PASSWORD_HASH="$(printf '%s' "$password" | sha256sum | cut -d ' ' -f 1)"
-        unset password
-        export XAI_IDS_DASHBOARD_PASSWORD_HASH
-    else
-        printf '%s\n' \
-            'Dashboard authentication is not configured. Set XAI_IDS_DASHBOARD_PASSWORD_HASH in the environment or gitignored .env file.' \
-            >&2
-        exit 1
-    fi
 fi
 
 exec ./venv/bin/streamlit run dashboard/app.py --server.port 8501

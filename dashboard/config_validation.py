@@ -34,9 +34,23 @@ def validate_live_capture_settings(
     scan_distinct_hosts: Any,
     scan_distinct_ports: Any,
     scan_window_seconds: Any,
+    brute_force_threshold: Any = 5,
+    brute_force_window_seconds: Any = 10.0,
+    flood_threshold: Any = 100,
+    flood_window_seconds: Any = 2.0,
+    flood_source_threshold: Any = 3,
+    slowloris_threshold: Any = 10,
+    slowloris_window_seconds: Any = 30.0,
+    slowloris_min_open_seconds: Any = 5.0,
+    arp_spoof_threshold: Any = 3,
+    arp_spoof_window_seconds: Any = 10.0,
+    vulnerability_scan_threshold: Any = 30,
+    vulnerability_scan_window_seconds: Any = 30.0,
+    os_scan_threshold: Any = 5,
     source_alert_rate_limit: Any = 20,
     source_alert_window_seconds: Any = 60.0,
-    capture_stall_seconds: Any = 30,
+    capture_stall_seconds: Any = 10,
+    capture_max_restarts: Any = 5,
 ) -> list[str]:
     """Return clear validation errors; an empty list means settings are safe to use."""
     errors = list(LIVE_CONFIG_ERRORS)
@@ -60,6 +74,12 @@ def validate_live_capture_settings(
         ("OOD threshold", ood_threshold, 0.0, 1.0),
         ("Source window seconds", source_window_seconds, 0.1, 60.0),
         ("Scan window seconds", scan_window_seconds, 0.1, 60.0),
+        ("Brute-force window seconds", brute_force_window_seconds, 0.1, 3600.0),
+        ("Flood window seconds", flood_window_seconds, 0.1, 3600.0),
+        ("SlowLoris window seconds", slowloris_window_seconds, 1.0, 3600.0),
+        ("SlowLoris minimum open seconds", slowloris_min_open_seconds, 0.1, 3600.0),
+        ("ARP spoof window seconds", arp_spoof_window_seconds, 0.1, 3600.0),
+        ("Vulnerability-scan window seconds", vulnerability_scan_window_seconds, 1.0, 3600.0),
         ("Source alert-rate window seconds", source_alert_window_seconds, 1.0, 3600.0),
     ):
         if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -71,8 +91,16 @@ def validate_live_capture_settings(
         ("Source window packet count", source_window_packets, 1, 1000),
         ("Distinct host threshold", scan_distinct_hosts, 1, 1000),
         ("Distinct port threshold", scan_distinct_ports, 1, 65535),
+        ("Brute-force threshold", brute_force_threshold, 1, 10000),
+        ("Flood threshold", flood_threshold, 1, 1000000),
+        ("Flood source threshold", flood_source_threshold, 1, 1000),
+        ("SlowLoris threshold", slowloris_threshold, 1, 1000000),
+        ("ARP spoof threshold", arp_spoof_threshold, 1, 1000000),
+        ("Vulnerability-scan threshold", vulnerability_scan_threshold, 1, 1000000),
+        ("OS-scan threshold", os_scan_threshold, 1, 65535),
         ("Per-source ML alert limit", source_alert_rate_limit, 1, 10000),
         ("Capture stall timeout", capture_stall_seconds, 1, 3600),
+        ("Capture max restarts", capture_max_restarts, 0, 100),
     ):
         if isinstance(value, bool) or not isinstance(value, int):
             errors.append(f"{name} must be an integer")

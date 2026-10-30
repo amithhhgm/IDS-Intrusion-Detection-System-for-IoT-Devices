@@ -18,7 +18,8 @@ load_env_file() {
         local key="${BASH_REMATCH[1]}"
         local value="${BASH_REMATCH[2]}"
         case "$key" in
-            XAI_IDS_DASHBOARD_PASSWORD_HASH|XAI_IDS_LIVE_CAPTURE_MODE|\
+            CAPTURE_INTERFACE|MONITOR_IP|ATTACKER_IPS|DEMO_HOSTS|CAPTURE_ALLOWLIST|\
+            XAI_IDS_LIVE_CAPTURE_MODE|\
             XAI_IDS_CAPTURE_INTERFACE|XAI_IDS_MONITOR_IP|XAI_IDS_CAPTURE_BPF|\
             XAI_IDS_CAPTURE_PROMISCUOUS|\
             XAI_IDS_CAPTURE_ALLOWLIST|XAI_IDS_CAPTURE_DENYLIST|\
@@ -29,6 +30,7 @@ load_env_file() {
             XAI_IDS_SCAN_DISTINCT_HOSTS|XAI_IDS_SCAN_DISTINCT_PORTS|\
             XAI_IDS_SCAN_WINDOW_SECONDS|XAI_IDS_SOURCE_ALERT_RATE_LIMIT|\
             XAI_IDS_SOURCE_ALERT_WINDOW_SECONDS|XAI_IDS_CAPTURE_STALL_SECONDS|\
+            XAI_IDS_CAPTURE_MAX_RESTARTS|\
             XAI_IDS_CONFIDENCE_THRESHOLD) ;;
             *) continue ;;
         esac
@@ -48,13 +50,13 @@ load_env_file() {
 
 load_env_file
 
-INTERFACE="${INTERFACE:-${XAI_IDS_CAPTURE_INTERFACE:-${1:-wlp8s0}}}"
-MONITOR_IP="${XAI_IDS_MONITOR_IP:-}"
-DEMO_HOSTS="${XAI_IDS_DEMO_HOSTS:-}"
+INTERFACE="${INTERFACE:-${CAPTURE_INTERFACE:-${XAI_IDS_CAPTURE_INTERFACE:-${1:-wlp8s0}}}}"
+MONITOR_IP="${MONITOR_IP:-${XAI_IDS_MONITOR_IP:-}}"
+DEMO_HOSTS="${DEMO_HOSTS:-${XAI_IDS_DEMO_HOSTS:-}}"
 IOT_DEVICE_IPS="${XAI_IDS_IOT_DEVICE_IPS:-}"
-ATTACKER_IPS="${XAI_IDS_ATTACKER_IPS:-}"
+ATTACKER_IPS="${ATTACKER_IPS:-${XAI_IDS_ATTACKER_IPS:-}}"
 DEMO_HOSTS_ONLY="${XAI_IDS_DEMO_HOSTS_ONLY:-true}"
-CAPTURE_ALLOWLIST="${XAI_IDS_CAPTURE_ALLOWLIST:-}"
+CAPTURE_ALLOWLIST="${CAPTURE_ALLOWLIST:-${XAI_IDS_CAPTURE_ALLOWLIST:-}}"
 DROP_PUBLIC="${XAI_IDS_DROP_PUBLIC:-true}"
 OOD_THRESHOLD="${XAI_IDS_OOD_THRESHOLD:-0.10}"
 SOURCE_WINDOW_FLAG="${XAI_IDS_SOURCE_IP_WINDOWS:-false}"
@@ -68,8 +70,6 @@ SOURCE_ALERT_WINDOW_SECONDS="${XAI_IDS_SOURCE_ALERT_WINDOW_SECONDS:-60.0}"
 CONFIDENCE_THRESHOLD="${XAI_IDS_CONFIDENCE_THRESHOLD:-0.70}"
 SKIP_CAPABILITY_CHECK="${XAI_IDS_SKIP_CAPABILITY_CHECK:-false}"
 LIVE_CAPTURE_MODE="${XAI_IDS_LIVE_CAPTURE_MODE:-false}"
-unset XAI_IDS_DASHBOARD_PASSWORD_HASH
-
 if ! ip link show dev "$INTERFACE" >/dev/null 2>&1; then
     printf 'ERROR: capture interface %s does not exist.\n' "$INTERFACE" >&2
     exit 1
@@ -87,19 +87,19 @@ fi
 IPV4_ADDRESS="${IPV4_LINE%/*}"
 IPV4_SUBNET="${IPV4_LINE#*/}"
 
-if [[ -n "$MONITOR_IP" && "$MONITOR_IP" != "$IPV4_ADDRESS" ]]; then
-    printf 'ERROR: configured monitor IP does not match the IPv4 address on capture interface %s.\n' \\
-        "$INTERFACE" >&2
-    exit 1
-fi
-
 printf 'Interface: %s\n' "$INTERFACE"
 printf 'IPv4: %s\n' "$IPV4_ADDRESS"
 printf 'Subnet: %s/%s\n' "$IPV4_ADDRESS" "$IPV4_SUBNET"
 
 if [[ -z "$MONITOR_IP" ]]; then
     MONITOR_IP="$IPV4_ADDRESS"
+    printf 'Monitor IP: %s (detected)\n' "$MONITOR_IP"
+elif [[ "$MONITOR_IP" != "$IPV4_ADDRESS" ]]; then
+    printf 'WARNING: XAI_IDS_MONITOR_IP=%s is stale; using detected %s for this run.\n' \
+        "$MONITOR_IP" "$IPV4_ADDRESS" >&2
+    MONITOR_IP="$IPV4_ADDRESS"
 fi
+NEIGHBORS="$(ip neigh show dev "$INTERFACE" 2>/dev/null || true)"
 
 VENV_PYTHON="${XAI_IDS_PYTHON:-$ROOT_DIR/venv/bin/python}"
 if [[ ! -x "$VENV_PYTHON" ]]; then
@@ -111,10 +111,10 @@ if [[ -z "$VENV_PYTHON" || ! -x "$VENV_PYTHON" ]]; then
 fi
 printf 'Interpreter used: %s\n' "$VENV_PYTHON"
 RESOLVED_VENV_PYTHON="$(readlink -f "$VENV_PYTHON")"
-if ! NETWORK_CIDR="$("$VENV_PYTHON" -c \\
-    'import ipaddress, sys; print(ipaddress.ip_interface(sys.argv[1]).network)' \\
+if ! NETWORK_CIDR="$("$VENV_PYTHON" -c \
+    'import ipaddress, sys; print(ipaddress.ip_interface(sys.argv[1]).network)' \
     "$IPV4_LINE" 2>/dev/null)"; then
-    printf 'ERROR: could not determine the IPv4 subnet for capture interface %s.\n' \\
+    printf 'ERROR: could not determine the IPv4 subnet for capture interface %s.\n' \
         "$INTERFACE" >&2
     exit 1
 fi
@@ -122,6 +122,23 @@ printf 'Network: %s\n' "$NETWORK_CIDR"
 if [[ -z "$CAPTURE_ALLOWLIST" ]]; then
     CAPTURE_ALLOWLIST="$NETWORK_CIDR"
     printf 'Effective capture allowlist: %s (derived from interface)\n' "$CAPTURE_ALLOWLIST"
+else
+    set +e
+    CAPTURE_ALLOWLIST="$CAPTURE_ALLOWLIST" IPV4_ADDRESS="$IPV4_ADDRESS" python3 - <<'PY'
+import ipaddress, os, sys
+try:
+    networks = [ipaddress.ip_network(item.strip(), strict=False) for item in os.environ["CAPTURE_ALLOWLIST"].split(",") if item.strip()]
+except ValueError:
+    raise SystemExit(2)
+raise SystemExit(0 if any(ipaddress.ip_address(os.environ["IPV4_ADDRESS"]) in network for network in networks) else 1)
+PY
+    allowlist_status=$?
+    set -e
+    if [[ "$allowlist_status" -eq 1 ]]; then
+        printf 'WARNING: XAI_IDS_CAPTURE_ALLOWLIST=%s is stale; using detected %s for this run.\n' \
+            "$CAPTURE_ALLOWLIST" "$NETWORK_CIDR" >&2
+        CAPTURE_ALLOWLIST="$NETWORK_CIDR"
+    fi
 fi
 PROTECTED_TARGETS="$IOT_DEVICE_IPS"
 if [[ -z "$PROTECTED_TARGETS" ]]; then
@@ -184,7 +201,6 @@ printf 'Confidence review threshold: %s\n' "$CONFIDENCE_THRESHOLD"
 printf 'INFO: A Wi-Fi client usually cannot see unicast traffic exchanged by other clients; use an in-path or mirrored capture topology for that traffic.\n'
 printf 'INFO: The capture allowlist must include the protected target or the LAN subnet used for host discovery.\n'
 
-DEMO_HOSTS="$DEMO_HOSTS" ATTACKER_IPS="$ATTACKER_IPS" \
 DEMO_HOSTS_ONLY="$DEMO_HOSTS_ONLY" MONITOR_IP="$MONITOR_IP" \
 DEMO_HOSTS="$DEMO_HOSTS" IOT_DEVICE_IPS="$IOT_DEVICE_IPS" \
 ATTACKER_IPS="$ATTACKER_IPS" \
@@ -201,16 +217,12 @@ iot_text = os.environ.get("IOT_DEVICE_IPS", "").strip()
 try:
     attacker_addresses = {ipaddress.ip_address(value) for value in attackers}
     monitor = ipaddress.ip_address(os.environ["MONITOR_IP"])
-    demo_addresses = {
-        ipaddress.ip_address(value.strip())
-        for value in os.environ.get("DEMO_HOSTS", "").split(",")
-        if value.strip()
-    }
+    demo_addresses = {ipaddress.ip_address(value.strip()) for value in demo_text.split(",") if value.strip()}
+    iot_addresses = {ipaddress.ip_address(value.strip()) for value in iot_text.split(",") if value.strip()}
 except ValueError as exc:
-    print(f"ERROR: attacker and demo-host values must be single IP addresses, not CIDRs: {exc}", file=sys.stderr)
+    print(f"ERROR: attacker, demo-host, and IoT target values must be single IP addresses, not CIDRs: {exc}", file=sys.stderr)
     raise SystemExit(1)
 
-expected = attacker_addresses | {monitor}
 demo_only = os.environ.get("DEMO_HOSTS_ONLY", "").lower() in {"true", "1", "yes", "on"}
 if demo_only and not (iot_addresses or demo_addresses or monitor):
     print("ERROR: Demo hosts only is enabled but no protected or demo host IPs are configured.", file=sys.stderr)
@@ -222,6 +234,9 @@ if [[ "$CAPABILITY_OK" != true ]]; then
     exit 1
 fi
 
+INTERFACE="$INTERFACE" MONITOR_IP="$MONITOR_IP" \
+IOT_DEVICE_IPS="$IOT_DEVICE_IPS" DEMO_HOSTS="$DEMO_HOSTS" \
+ATTACKER_IPS="$ATTACKER_IPS" NEIGHBORS="$NEIGHBORS" \
 "$VENV_PYTHON" - <<'PY'
 from __future__ import annotations
 import ipaddress
@@ -255,6 +270,9 @@ seen = {
 }
 
 def _predicate(packet):
+    from scapy.layers.l2 import ARP
+    from scapy.layers.inet import IP
+    from scapy.layers.inet6 import IPv6
     seen['packets'] += 1
     arp = packet.getlayer(ARP)
     if arp is not None:
@@ -276,7 +294,7 @@ def _predicate(packet):
     return None
 
 try:
-    sniff(iface=iface, timeout=3, prn=_predicate, store=False)
+    sniff(iface=iface, timeout=10, prn=_predicate, store=False)
 except Exception as exc:
     print(f'ERROR: 10-second live sniff failed on {iface}: {exc}', flush=True)
     raise SystemExit(1)

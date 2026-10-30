@@ -39,18 +39,30 @@ from config import (
     LIVE_CAPTURE_ALLOWLIST, LIVE_CAPTURE_BPF, LIVE_CAPTURE_BROADCAST_CIDRS,
     LIVE_CAPTURE_DENYLIST, LIVE_CAPTURE_DROP_PUBLIC,
     LIVE_CAPTURE_PROMISCUOUS, LIVE_CAPTURE_MODE,
+    LIVE_CAPTURE_INTERFACE,
     LIVE_DEMO_HOSTS, LIVE_DEMO_HOSTS_ONLY, LIVE_CAPTURE_SOURCE_IP_WINDOWS,
     LIVE_OOD_THRESHOLD, LIVE_SOURCE_WINDOW_PACKETS, LIVE_SOURCE_WINDOW_SECONDS,
     LIVE_SCAN_DISTINCT_HOSTS, LIVE_SCAN_DISTINCT_PORTS, LIVE_SCAN_WINDOW_SECONDS,
+    LIVE_BRUTE_FORCE_THRESHOLD, LIVE_BRUTE_FORCE_WINDOW_SECONDS,
+    LIVE_FLOOD_THRESHOLD, LIVE_FLOOD_WINDOW_SECONDS,
+    LIVE_FLOOD_SOURCE_THRESHOLD, LIVE_SLOWLORIS_THRESHOLD,
+    LIVE_SLOWLORIS_WINDOW_SECONDS, LIVE_SLOWLORIS_MIN_OPEN_SECONDS,
+    LIVE_ARP_SPOOF_THRESHOLD, LIVE_ARP_SPOOF_WINDOW_SECONDS,
+    LIVE_VULNERABILITY_SCAN_THRESHOLD,
+    LIVE_VULNERABILITY_SCAN_WINDOW_SECONDS, LIVE_OS_SCAN_THRESHOLD,
     LIVE_SOURCE_ALERT_RATE_LIMIT, LIVE_SOURCE_ALERT_WINDOW_SECONDS,
     LIVE_CAPTURE_STALL_SECONDS,
+    LIVE_CAPTURE_MAX_RESTARTS,
+    LIVE_ALERT_HOLD_SECONDS,
+    LIVE_MODEL_PATH,
     LIVE_IOT_DEVICE_IPS, LIVE_MONITOR_IP,
     MODEL_DIR, RESULT_DIR, LABEL_MAP, N_CLASSES,
 )
 from data.schema import FEATURE_NAMES
 from dashboard.traffic_safety import (
-    flow_filter_reason, flow_is_allowed, is_impossible_network_label, load_ood_guard,
-    combine_host_networks, parse_demo_hosts, parse_iot_device_ips, parse_networks,
+    effective_capture_allowlist, flow_filter_reason, flow_is_allowed,
+    is_impossible_network_label, load_ood_guard, combine_host_networks,
+    parse_demo_hosts, parse_iot_device_ips, parse_networks,
 )
 from dashboard.production import (
     append_withheld_audit,
@@ -62,15 +74,18 @@ from dashboard.production import (
     publish_capture_status,
     update_alert_correlation,
 )
+from dashboard.network_config import resolve_network
 from dashboard.rule_alerts import (
     add_evidence_fields,
     group_alerts_for_display,
     non_technical_rule_summary,
+    recommended_next_step,
     rule_target_details,
     rule_severity,
 )
 logger = logging.getLogger("dashboard")
 LOW_CONFIDENCE_THRESHOLD = float(os.getenv("XAI_IDS_CONFIDENCE_THRESHOLD", "0.70"))
+ACTIVE_LABEL_MAP = dict(LABEL_MAP)
 WITHHELD_FLOWS_METRIC_LABEL = (
     "N flows withheld (out-of-distribution or low confidence)"
 )
@@ -94,6 +109,7 @@ def get_visible_alerts(alerts: list) -> list:
     return [
         alert for alert in alerts
         if alert.get("rule_alert")
+        or alert.get("replay")
         or (
             alert.get("label", 0) > 0
             and not should_hide_noisy_alert(alert)
@@ -119,6 +135,12 @@ def on_demo_mode_change() -> None:
 def on_live_mode_change() -> None:
     if st.session_state["live_mode"]:
         st.session_state["demo_mode"] = False
+
+
+def on_replay_mode_change() -> None:
+    if st.session_state["replay_mode"]:
+        st.session_state["demo_mode"] = False
+        st.session_state["live_mode"] = False
 
 
 def append_withheld_alert_log(alert: dict) -> None:
@@ -163,6 +185,7 @@ def dedupe_ml_alert(
     """Suppress repeated model alerts per source IP and class for 30 seconds."""
     if (
         alert.get("rule_alert")
+        or alert.get("replay")
         or alert.get("source_ip") is None
         or alert.get("label", 0) <= 0
     ):
@@ -294,10 +317,56 @@ def init_state():
         "recent_ml_alerts": {},
         "recent_source_alerts": OrderedDict(),
         "view":          "Technical",
+        "alert_display_started": {},
+        "alert_details_expanded": {},
+        "pause_live_updates": False,
+        "group_repeated_alerts": False,
+        "replay_mode": False,
+        "replay_class": "Benign_Final",
+        "replay_iterator": None,
+        "replay_iterator_class": None,
+        "replay_sequence": 0,
     }
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
+
+
+def retain_alerts(alerts: list[dict], max_alerts: int, hold_seconds: float,
+                  now: Optional[float] = None) -> list[dict]:
+    """Trim old alerts while retaining every alert still within its display hold."""
+    current = time.monotonic() if now is None else now
+    starts = st.session_state.setdefault("alert_display_started", {})
+    unique: dict[str, dict] = {}
+    for alert in alerts:
+        alert_id = str(alert.get("alert_id") or id(alert))
+        starts.setdefault(alert_id, current)
+        unique[alert_id] = alert
+    alerts = list(unique.values())
+    held = [
+        alert for alert in alerts
+        if current - starts.get(str(alert.get("alert_id") or id(alert)), current) < hold_seconds
+    ]
+    unheld = [
+        alert for alert in alerts
+        if current - starts.get(str(alert.get("alert_id") or id(alert)), current) >= hold_seconds
+    ]
+    retained = held + unheld[-max_alerts:]
+    return retained
+
+
+def details_expanded(alert_id: str) -> bool:
+    """Return the persisted Details state for one alert card."""
+    return bool(
+        st.session_state.setdefault("alert_details_expanded", {}).get(
+            str(alert_id), False
+        )
+    )
+
+
+def should_poll_live_updates(paused: bool) -> bool:
+    """Capture remains active while paused; only UI queue polling is frozen."""
+    return not paused
 
 
 def ensure_models_loaded():
@@ -332,10 +401,17 @@ def load_models():
     from xai.shap_explainer import TreeSHAPExplainer
     from xai.llm_explainer import LLMExplainer
 
-    verify_artifacts()
     lgbm = LightGBMDetector()
+    model_path = Path(LIVE_MODEL_PATH) if LIVE_MODEL_PATH else None
+    live_artifact_dir = None
+    if model_path:
+        if not model_path.is_absolute():
+            model_path = ROOT / model_path
+        live_artifact_dir = model_path.parent
+    else:
+        verify_artifacts()
     try:
-        lgbm.load()
+        lgbm.load(model_path)
         loaded = True
     except Exception:
         logger.exception("lightgbm_load_failed")
@@ -350,17 +426,34 @@ def load_models():
 
     llm_exp = LLMExplainer()
     try:
-        scaler = load_scaler()
+        scaler = load_scaler(
+            live_artifact_dir / "live_scaler.pkl"
+            if live_artifact_dir else None
+        )
     except Exception as exc:
         logger.warning("Scaler load failed: %s", exc)
         scaler = None
 
     try:
-        ood_guard = load_ood_guard()
+        ood_guard = load_ood_guard(
+            live_artifact_dir / "live_ood_reference.pkl"
+            if live_artifact_dir else None
+        )
     except Exception as exc:
         logger.warning("Live OOD reference load failed: %s", exc)
         ood_guard = None
 
+    if live_artifact_dir:
+        mapping_path = live_artifact_dir / "live_label_mapping.json"
+        if mapping_path.exists():
+            try:
+                ACTIVE_LABEL_MAP.clear()
+                ACTIVE_LABEL_MAP.update({
+                    int(key): value
+                    for key, value in json.loads(mapping_path.read_text()).items()
+                })
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                logger.exception("live_label_mapping_load_failed")
     return lgbm if loaded else None, shap_exp, onnx_engine, llm_exp, scaler, ood_guard
 
 
@@ -405,7 +498,7 @@ def generate_demo_alert() -> dict:
         "source_ip":   f"192.168.{random.randint(1,10)}.{random.randint(2,254)}",
         "dest_ip":     f"10.0.0.{random.randint(1,50)}",
         "label":       label,
-        "class_name":  LABEL_MAP.get(label, "Unknown"),
+        "class_name":  ACTIVE_LABEL_MAP.get(label, "Unknown"),
         "confidence":  round(confidence, 4),
         "severity":    get_severity(label, confidence),
         "features":    x_demo,
@@ -433,10 +526,27 @@ def make_rule_alert(rule: dict) -> dict:
     first_seen = float(rule.get("first_seen", timestamp))
     last_seen = float(rule.get("last_seen", timestamp))
     is_port_scan = "port scan" in str(rule["alert_type"]).lower()
+    is_brute_force = "repeated connection" in str(rule["alert_type"]).lower()
+    rule_text = str(rule["alert_type"]).lower()
+    is_arp_spoof = "arp spoof" in rule_text or "arpspoof" in rule_text
+    is_flood = any(
+        marker in rule_text
+        for marker in (
+            "flood", "slowloris", "fragmentation", "pshack", "rstfin",
+        )
+    )
     count = int(rule.get("observed_count", rule.get("distinct_count", 0)))
-    threshold = int(rule.get("threshold", LIVE_SCAN_DISTINCT_PORTS if is_port_scan else LIVE_SCAN_DISTINCT_HOSTS))
+    threshold = int(rule.get(
+        "threshold",
+        LIVE_BRUTE_FORCE_THRESHOLD if is_brute_force
+        else LIVE_ARP_SPOOF_THRESHOLD if is_arp_spoof
+        else LIVE_FLOOD_THRESHOLD if is_flood
+        else LIVE_SCAN_DISTINCT_PORTS if is_port_scan
+        else LIVE_SCAN_DISTINCT_HOSTS,
+    ))
     alert = {
         "alert_id": rule.get("alert_id") or make_alert_id(),
+        "alert_update": bool(rule.get("alert_update")),
         "timestamp": datetime.fromtimestamp(timestamp).strftime("%H:%M:%S.%f")[:12],
         "timestamp_epoch": timestamp,
         "first_seen": datetime.fromtimestamp(first_seen).strftime("%H:%M:%S.%f")[:12],
@@ -444,6 +554,8 @@ def make_rule_alert(rule: dict) -> dict:
         "source_ip": rule["source_ip"],
         "source_mac": rule.get("source_mac"),
         "dest_ip": rule["dest_ip"],
+        "destination_port": rule.get("destination_port", rule.get("dest_port")),
+        "dest_port": rule.get("dest_port", rule.get("destination_port")),
         "session_id": rule.get("session_id"),
         "capture_started_at": rule.get("capture_started_at"),
         "first_packet_captured_at": rule.get("first_packet_captured_at"),
@@ -460,7 +572,13 @@ def make_rule_alert(rule: dict) -> dict:
         "observed_count": count,
         "distinct_count": count,
         "threshold": threshold,
-        "window_seconds": float(rule.get("window_seconds", LIVE_SCAN_WINDOW_SECONDS)),
+        "window_seconds": float(rule.get(
+            "window_seconds",
+            LIVE_BRUTE_FORCE_WINDOW_SECONDS if is_brute_force
+            else LIVE_ARP_SPOOF_WINDOW_SECONDS if is_arp_spoof
+            else LIVE_FLOOD_WINDOW_SECONDS if is_flood
+            else LIVE_SCAN_WINDOW_SECONDS,
+        )),
         "rate_per_second": float(
             rule.get(
                 "rate_per_second",
@@ -473,20 +591,37 @@ def make_rule_alert(rule: dict) -> dict:
         "scanned_range": rule.get("scanned_range"),
         "port_sample": rule.get("port_sample", []),
         "protocol_mix": rule.get("protocol_mix", "Unknown"),
+        "arp_claimed_ip": rule.get("arp_claimed_ip"),
+        "arp_claimed_mac": rule.get("arp_claimed_mac"),
+        "arp_recipient_ip": rule.get("arp_recipient_ip"),
+        "conflicting_replies": rule.get("conflicting_replies", 0),
+        "unsolicited_replies": rule.get("unsolicited_replies", 0),
+        "corroborated_count": rule.get("corroborated_count", 0),
         "correlation_id": rule.get("correlation_id"),
         "correlated_alert_ids": rule.get("correlated_alert_ids", []),
         "explanation": explanation,
         "repeat_count": 1,
-        "cooldown_seconds": LIVE_SCAN_WINDOW_SECONDS,
+        "cooldown_seconds": (
+            LIVE_BRUTE_FORCE_WINDOW_SECONDS
+            if is_brute_force else LIVE_FLOOD_WINDOW_SECONDS
+            if is_flood else LIVE_ARP_SPOOF_WINDOW_SECONDS
+            if is_arp_spoof else LIVE_SCAN_WINDOW_SECONDS
+        ),
         "mitre_attack": (
-            "T1046 Network Service Discovery"
-            if is_port_scan
-            else "T1018 Remote System Discovery"
+            "T1110 Brute Force"
+            if is_brute_force
+        else "T1557 Adversary-in-the-Middle"
+        if is_arp_spoof
+        else "T1498 Network Denial of Service"
+        if is_flood
+        else "T1046 Network Service Discovery"
+        if is_port_scan or any(
+            marker in rule_text
+            for marker in ("osscan", "vulnerability", "pingsweep")
+        )
+        else "T1018 Remote System Discovery"
         ),
-        "recommended_next_step": (
-            "Check whether this device is authorized; consider isolating it at the router. "
-            "This is advisory only; the IDS does not block automatically."
-        ),
+        "recommended_next_step": recommended_next_step(rule),
         "needs_review": True,
         "needs_review_reason": (
             "A rule-based scan heuristic threshold was reached. Verify the traffic; "
@@ -537,6 +672,30 @@ def render_sidebar():
     from dashboard.live_capture import detect_interface
 
     with st.sidebar:
+        pause_live_updates = st.checkbox(
+            "Pause live updates",
+            value=st.session_state.get("pause_live_updates", False),
+            key="pause_live_updates",
+            help="Freeze the alert list while capture continues in the background.",
+        )
+        group_repeated_alerts = st.checkbox(
+            "Group repeated alerts",
+            value=st.session_state.get("group_repeated_alerts", False),
+            key="group_repeated_alerts",
+            help="Combine near-duplicate rule alerts into one sequence card.",
+        )
+        alert_hold_seconds = st.number_input(
+            "Alert display hold (seconds)",
+            min_value=0.0,
+            max_value=3600.0,
+            value=max(float(LIVE_ALERT_HOLD_SECONDS), 0.0),
+            step=5.0,
+            help="Keep each alert card visible for at least this long unless cleared.",
+        )
+        if st.button("Clear alerts"):
+            st.session_state["alerts"].clear()
+            st.session_state["alert_display_started"].clear()
+            st.session_state["alert_details_expanded"].clear()
         if st.session_state.get("demo_mode") and st.session_state.get("live_mode"):
             st.session_state["demo_mode"] = False
 
@@ -552,7 +711,24 @@ def render_sidebar():
             key="live_mode",
             on_change=on_live_mode_change,
         )
-        interface = detect_interface()
+        replay_mode = st.checkbox(
+            "Replay CICIoT2023 test rows",
+            value=st.session_state.get("replay_mode", False),
+            key="replay_mode",
+            on_change=on_replay_mode_change,
+        )
+        replay_class = st.session_state.get("replay_class", "Benign_Final")
+        if replay_mode:
+            from dashboard.replay import REPLAY_FOLDERS
+
+            replay_class = st.selectbox(
+                "Replay class",
+                options=list(REPLAY_FOLDERS),
+                index=list(REPLAY_FOLDERS).index(replay_class)
+                if replay_class in REPLAY_FOLDERS else 0,
+                key="replay_class",
+            )
+        interface = LIVE_CAPTURE_INTERFACE or detect_interface()
         interface_ip, _ = interface_ipv4_settings(interface)
         flow_timeout = 60.0
         bpf_filter = LIVE_CAPTURE_BPF
@@ -569,8 +745,43 @@ def render_sidebar():
         source_ip_windows = LIVE_CAPTURE_SOURCE_IP_WINDOWS
         source_window_packets = LIVE_SOURCE_WINDOW_PACKETS
         source_window_seconds = LIVE_SOURCE_WINDOW_SECONDS
+        attacker_ips_text = os.getenv(
+            "ATTACKER_IPS", os.getenv("XAI_IDS_ATTACKER_IPS", "")
+        )
+        auto_detect_hosts = False
+        detected_hosts = ()
         if live_mode:
             interface = st.text_input("Capture interface", value=interface)
+            network = resolve_network(
+                interface,
+                LIVE_MONITOR_IP,
+                LIVE_CAPTURE_ALLOWLIST,
+                demo_hosts,
+                attacker_ips_text,
+            )
+            for warning in network.warnings:
+                st.warning(warning)
+            auto_detect_hosts = st.checkbox("Auto-detect hosts", value=False)
+            if auto_detect_hosts:
+                detected_hosts = st.multiselect(
+                    "Hosts from neighbor table",
+                    options=list(network.neighbors),
+                    default=[],
+                    help="Select discovered neighbors to add to Demo host IPs and attacker IPs.",
+                )
+                if detected_hosts:
+                    demo_hosts = ",".join(
+                        dict.fromkeys(
+                            [item.strip() for item in demo_hosts.split(",") if item.strip()]
+                            + list(detected_hosts)
+                        )
+                    )
+                    attacker_ips_text = ",".join(
+                        dict.fromkeys(
+                            [item.strip() for item in attacker_ips_text.split(",") if item.strip()]
+                            + list(detected_hosts)
+                        )
+                    )
             flow_timeout = st.number_input(
                 "Flow timeout (seconds)", min_value=5.0, max_value=3600.0,
                 value=60.0, step=5.0,
@@ -582,7 +793,9 @@ def render_sidebar():
             demo_hosts_only = st.checkbox("Demo hosts only", value=LIVE_DEMO_HOSTS_ONLY)
             demo_hosts = st.text_input(
                 "Demo host IPs", value=demo_hosts,
-                disabled=not demo_hosts_only,
+            )
+            attacker_ips_text = st.text_input(
+                "Attacker IPs", value=attacker_ips_text,
             )
             ood_threshold = st.slider(
                 "OOD threshold (fraction)", min_value=0.0, max_value=1.0,
@@ -608,16 +821,26 @@ def render_sidebar():
                     parse_demo_hosts(demo_hosts)
                 except ValueError:
                     st.warning("Demo hosts must be individual IP addresses, not CIDRs or subnets.")
-            st.caption("Live mode uses real packets only; demo mode is ignored while enabled.")
+            st.caption("Live mode uses real packets only; replay/demo modes are disabled while enabled.")
 
+        if replay_mode:
+            st.caption("Replay streams held-out CICIoT2023 rows with model predictions and SHAP explanations.")
         if live_mode and st.session_state.get("live_capture") is not None:
             capture = st.session_state["live_capture"]
             with st.expander("Capture diagnostics", expanded=False):
                 st.json({
                     "capture_status": (
-                        "running" if capture.running else "stopped"
+                        "stalled"
+                        if capture.stalled
+                        else "running" if capture.running else "stopped"
                     ),
                     "last_packet_time": capture.last_packet_time,
+                    "seconds_since_last_packet": capture.seconds_since_last_packet(),
+                    "restart_count": capture.restart_count,
+                    "stall_restart_count": capture.stall_restart_count,
+                    "stall_timeout_seconds": capture.stall_timeout_seconds,
+                    "arp_detection_enabled": capture.arp_enabled,
+                    "effective_network": getattr(capture, "network_resolution", None),
                     **capture.metrics,
                     "target_visibility": capture.target_visibility(),
                     "arp_requests_by_source": dict(capture.arp_requests_by_source),
@@ -643,6 +866,10 @@ def render_sidebar():
             demo_mode, live_mode, interface, flow_timeout,
             bpf_filter, drop_public, demo_hosts_only, demo_hosts, ood_threshold,
             source_ip_windows, source_window_packets, source_window_seconds,
+            attacker_ips_text, auto_detect_hosts, detected_hosts,
+            pause_live_updates, alert_hold_seconds,
+            group_repeated_alerts,
+            replay_mode, replay_class,
         )
 
 
@@ -692,6 +919,8 @@ def _rule_title(alert: dict) -> str:
         return "host discovery"
     if "port scan" in alert_type.lower():
         return "port scan"
+    if "repeated connection" in alert_type.lower():
+        return "repeated connection attempts"
     return alert_type
 
 
@@ -743,6 +972,34 @@ def _render_rule_evidence(alert: dict, key: str) -> None:
             st.caption(f"{targets}{suffix}")
 
 
+def _severity_badge(severity: str) -> str:
+    color = SEVERITY_COLOUR.get(severity, BLUE)
+    return (
+        f"<span style='display:inline-block;padding:3px 10px;border-radius:999px;"
+        f"background:{color};color:white;font-size:0.78rem;font-weight:700'>"
+        f"{severity}</span>"
+    )
+
+
+def _rule_summary(alert: dict) -> str:
+    title = _rule_title(alert)
+    source = alert.get("source_ip", "unknown source")
+    destination = alert.get("dest_ip", "unknown target")
+    if "Recon-PingSweep" in str(alert.get("class_name", "")):
+        target_ips = alert.get("target_ips") or []
+        if target_ips:
+            destination = ", ".join(target_ips)
+    if "repeated connection" in str(alert.get("class_name", "")).lower():
+        port = alert.get("destination_port", alert.get("dest_port", "?"))
+        destination = f"{destination}:{port}"
+    count = int(alert.get("observed_count") or alert.get("distinct_count") or 0)
+    threshold = int(alert.get("threshold") or 0)
+    return (
+        f"{title} · {source} → {destination} · "
+        f"{alert.get('timestamp', 'Unknown')} · {count}/{threshold}"
+    )
+
+
 def _render_rule_group(group: dict, index: int, view: str) -> None:
     members = group["alerts"]
     latest = members[-1]
@@ -752,13 +1009,29 @@ def _render_rule_group(group: dict, index: int, view: str) -> None:
         sequence = " then ".join(_rule_title(member) for member in members)
         heading = f"Reconnaissance sequence from {latest['source_ip']}: {sequence}"
     else:
-        heading = (
-            f"{_rule_title(latest)} — {latest['source_ip']} → {latest['dest_ip']}"
-        )
+        destination = latest.get("dest_ip", "unknown target")
+        if "Recon-PingSweep" in str(latest.get("class_name", "")):
+            target_ips = latest.get("target_ips") or []
+            if target_ips:
+                destination = ", ".join(target_ips)
+        if "repeated connection" in str(latest.get("class_name", "")).lower():
+            heading = (
+                f"repeated connection attempts — {latest['source_ip']} → "
+                f"{latest['dest_ip']}:{latest.get('destination_port', latest.get('dest_port', '?'))}"
+            )
+        else:
+            heading = (
+                f"{_rule_title(latest)} — {latest['source_ip']} → {destination}"
+            )
     with st.container(border=True):
-        st.markdown(f"**{heading}**")
+        st.markdown(
+            f"<div style='display:flex;justify-content:space-between;gap:1rem;"
+            f"align-items:center'><strong>{heading}</strong>"
+            f"{_severity_badge(severity)}</div>",
+            unsafe_allow_html=True,
+        )
+        st.caption(_rule_summary(latest))
         st.caption(
-            f"{latest.get('timestamp', '')} · Severity: {severity} · "
             f"Evidence strength: {latest.get('evidence_band', 'Unknown')} "
             f"({latest.get('evidence_strength_ratio', 0.0):.1f}x threshold)"
         )
@@ -784,7 +1057,10 @@ def _render_rule_group(group: dict, index: int, view: str) -> None:
                     "Review whether the device is authorized; no automatic blocking.",
                 )
             )
-        with st.expander("Details"):
+        with st.expander(
+            "Details",
+            expanded=details_expanded(str(latest.get("alert_id", index))),
+        ):
             if group["kind"] == "incident":
                 for member_index, member in enumerate(members):
                     st.markdown(
@@ -807,12 +1083,17 @@ def _render_ml_alert(alert: dict, index: int, view: str) -> None:
     confidence_display = f"{confidence:.1%}" if confidence is not None else "N/A"
     name = alert["class_name"]
     if view == "Non-Technical":
-        if label == 0:
+        if label == 0 and not alert.get("replay"):
             return
         with st.container(border=True):
             st.markdown(
                 f"**{alert.get('timestamp', '')} · {severity} · {name}**"
             )
+            if alert.get("replay"):
+                st.caption(
+                    f"Replay ground truth: {alert.get('ground_truth_class', 'Unknown')} "
+                    f"(model prediction is independent)"
+                )
             st.write(alert.get("llm_summary") or "Generating explanation...")
         return
 
@@ -822,8 +1103,16 @@ def _render_ml_alert(alert: dict, index: int, view: str) -> None:
             f"{alert['source_ip']} → {alert['dest_ip']} · "
             f"Confidence: {confidence_display}**"
         )
-        with st.expander("Details"):
+        with st.expander(
+            "Details",
+            expanded=details_expanded(str(alert.get("alert_id", index))),
+        ):
             st.write(f"**Severity:** {severity}")
+            if alert.get("replay"):
+                st.write(
+                    f"**Replay ground truth:** `{alert.get('ground_truth_class', 'Unknown')}` "
+                    f"(label {alert.get('ground_truth_label', 'Unknown')})"
+                )
             st.write(f"**Source IP:** `{alert['source_ip']}`")
             if alert.get("ood_score") is not None:
                 st.write(f"**OOD score:** {alert['ood_score']:.1%}")
@@ -867,7 +1156,7 @@ def _render_ml_alert(alert: dict, index: int, view: str) -> None:
                 st.write(alert["llm_summary"])
 
 
-def render_alert_stream(alerts: list, view: str):
+def render_alert_stream(alerts: list, view: str, group_repeated_alerts: bool = False):
     st.markdown("### 🔴 Live Alert Stream")
     visible_alerts = get_visible_alerts(alerts)
     if not alerts:
@@ -877,7 +1166,9 @@ def render_alert_stream(alerts: list, view: str):
         st.info(make_empty_alert_message(alerts))
         return
 
-    display_groups = group_alerts_for_display(visible_alerts)[-20:]
+    display_groups = group_alerts_for_display(
+        visible_alerts, group_repeats=group_repeated_alerts
+    )[-20:]
     for index, group in enumerate(reversed(display_groups)):
         if group["alerts"][0].get("rule_alert"):
             _render_rule_group(group, index, view)
@@ -1034,7 +1325,7 @@ def enrich_alert(
         return alert
     label, confidence, _ = lgbm.predict_single(features)
     alert["label"] = int(label)
-    alert["class_name"] = LABEL_MAP.get(int(label), "Unknown")
+    alert["class_name"] = ACTIVE_LABEL_MAP.get(int(label), "Unknown")
     alert["confidence"] = float(confidence)
     alert["severity"] = get_severity(int(label), float(confidence))
 
@@ -1085,6 +1376,10 @@ def main():
         demo_mode, live_mode, interface, flow_timeout,
         bpf_filter, drop_public, demo_hosts_only, demo_hosts_text, ood_threshold,
         source_ip_windows, source_window_packets, source_window_seconds,
+        attacker_ips_text, auto_detect_hosts, detected_hosts,
+        pause_live_updates, alert_hold_seconds,
+        group_repeated_alerts,
+        replay_mode, replay_class,
     ) = render_sidebar()
     render_header()
     if demo_mode:
@@ -1114,14 +1409,22 @@ def main():
         new_alerts = []
         live_config_errors = []
         protected_targets = ()
+        network_resolution = None
         if live_mode:
             from dashboard.config_validation import validate_live_capture_settings
 
+            validation_network = resolve_network(
+                interface,
+                LIVE_MONITOR_IP,
+                LIVE_CAPTURE_ALLOWLIST,
+                demo_hosts_text,
+                attacker_ips_text,
+            )
             live_config_errors = validate_live_capture_settings(
                 interface=interface,
                 flow_timeout=flow_timeout,
                 bpf_filter=bpf_filter,
-                allowlist=LIVE_CAPTURE_ALLOWLIST,
+                allowlist=validation_network.allowlist,
                 denylist=LIVE_CAPTURE_DENYLIST,
                 broadcast_cidrs=LIVE_CAPTURE_BROADCAST_CIDRS,
                 drop_public=drop_public,
@@ -1129,7 +1432,7 @@ def main():
                 demo_hosts_only=demo_hosts_only,
                 demo_hosts=demo_hosts_text,
                 iot_device_ips=LIVE_IOT_DEVICE_IPS,
-                monitor_ip=LIVE_MONITOR_IP or interface_ipv4_settings(interface)[0] or "",
+                monitor_ip=validation_network.monitor_ip or "",
                 ood_threshold=ood_threshold,
                 source_ip_windows=source_ip_windows,
                 source_window_packets=source_window_packets,
@@ -1137,9 +1440,23 @@ def main():
                 scan_distinct_hosts=LIVE_SCAN_DISTINCT_HOSTS,
                 scan_distinct_ports=LIVE_SCAN_DISTINCT_PORTS,
                 scan_window_seconds=LIVE_SCAN_WINDOW_SECONDS,
+                brute_force_threshold=LIVE_BRUTE_FORCE_THRESHOLD,
+                brute_force_window_seconds=LIVE_BRUTE_FORCE_WINDOW_SECONDS,
+                flood_threshold=LIVE_FLOOD_THRESHOLD,
+                flood_window_seconds=LIVE_FLOOD_WINDOW_SECONDS,
+                flood_source_threshold=LIVE_FLOOD_SOURCE_THRESHOLD,
+                slowloris_threshold=LIVE_SLOWLORIS_THRESHOLD,
+                slowloris_window_seconds=LIVE_SLOWLORIS_WINDOW_SECONDS,
+                slowloris_min_open_seconds=LIVE_SLOWLORIS_MIN_OPEN_SECONDS,
+                arp_spoof_threshold=LIVE_ARP_SPOOF_THRESHOLD,
+                arp_spoof_window_seconds=LIVE_ARP_SPOOF_WINDOW_SECONDS,
+                vulnerability_scan_threshold=LIVE_VULNERABILITY_SCAN_THRESHOLD,
+                vulnerability_scan_window_seconds=LIVE_VULNERABILITY_SCAN_WINDOW_SECONDS,
+                os_scan_threshold=LIVE_OS_SCAN_THRESHOLD,
                 source_alert_rate_limit=LIVE_SOURCE_ALERT_RATE_LIMIT,
                 source_alert_window_seconds=LIVE_SOURCE_ALERT_WINDOW_SECONDS,
                 capture_stall_seconds=LIVE_CAPTURE_STALL_SECONDS,
+                capture_max_restarts=LIVE_CAPTURE_MAX_RESTARTS,
             )
             if live_config_errors:
                 st.error("Live capture refused because its configuration is invalid:\n- "
@@ -1158,12 +1475,17 @@ def main():
         if live_mode and not live_config_errors:
             from dashboard.live_capture import LivePacketCapture
 
-            interface_ip, interface_network = interface_ipv4_settings(interface)
-            allowlist = parse_networks(LIVE_CAPTURE_ALLOWLIST)
-            if not allowlist and interface_network is not None:
-                allowlist = (interface_network,)
-            denylist = parse_networks(LIVE_CAPTURE_DENYLIST)
-            broadcast_networks = parse_networks(LIVE_CAPTURE_BROADCAST_CIDRS)
+            network_resolution = resolve_network(
+                interface,
+                LIVE_MONITOR_IP,
+                LIVE_CAPTURE_ALLOWLIST,
+                demo_hosts_text,
+                attacker_ips_text,
+            )
+            for warning in network_resolution.warnings:
+                st.warning(warning)
+            interface_ip = network_resolution.interface_ip
+            interface_network = network_resolution.interface_network
             try:
                 sidebar_hosts = parse_demo_hosts(demo_hosts_text)
                 legacy_hosts = parse_demo_hosts(LIVE_DEMO_HOSTS)
@@ -1175,19 +1497,36 @@ def main():
                 demo_hosts = ()
                 configured_iot_hosts = ()
                 sidebar_hosts = ()
-            protected_targets = configured_iot_hosts or sidebar_hosts or (
-                parse_iot_device_ips(LIVE_MONITOR_IP or interface_ip)
-                if LIVE_MONITOR_IP or interface_ip else ()
+            configured_allowlist = network_resolution.allowlist
+            allowlist = effective_capture_allowlist(
+                configured_allowlist,
+                interface_network,
+                demo_hosts_only=demo_hosts_only,
+                demo_hosts=demo_hosts,
             )
-            try:
-                attacker_ips = tuple(
-                    str(address.network_address)
-                    for address in parse_iot_device_ips(
-                        os.getenv("XAI_IDS_ATTACKER_IPS", "")
-                    )
+            denylist = parse_networks(LIVE_CAPTURE_DENYLIST)
+            broadcast_networks = parse_networks(LIVE_CAPTURE_BROADCAST_CIDRS)
+            effective_monitor_ip = network_resolution.monitor_ip or interface_ip
+            gateway_ip = network_resolution.gateway_ip
+            effective_attacker_ips = tuple(
+                address
+                for address in network_resolution.attacker_ips
+                if address != gateway_ip and address != effective_monitor_ip
+            )
+            if effective_monitor_ip:
+                monitor_network = parse_iot_device_ips(effective_monitor_ip)
+                demo_hosts = combine_host_networks(demo_hosts, monitor_network)
+                allowlist = effective_capture_allowlist(
+                    allowlist,
+                    interface_network,
+                    demo_hosts_only=demo_hosts_only,
+                    demo_hosts=demo_hosts,
                 )
-            except ValueError:
-                attacker_ips = ()
+            protected_targets = configured_iot_hosts or sidebar_hosts or (
+                parse_iot_device_ips(effective_monitor_ip)
+                if effective_monitor_ip else ()
+            )
+            attacker_ips = effective_attacker_ips
 
             def address_filter(source_ip, dest_ip):
                 return flow_is_allowed(
@@ -1219,10 +1558,12 @@ def main():
                 source_window_packets, source_window_seconds,
                 LIVE_SCAN_DISTINCT_HOSTS, LIVE_SCAN_DISTINCT_PORTS,
                 LIVE_SCAN_WINDOW_SECONDS, LIVE_CAPTURE_PROMISCUOUS,
+                LIVE_BRUTE_FORCE_THRESHOLD, LIVE_BRUTE_FORCE_WINDOW_SECONDS,
+                LIVE_ARP_SPOOF_THRESHOLD, LIVE_ARP_SPOOF_WINDOW_SECONDS,
                 LIVE_SOURCE_ALERT_RATE_LIMIT,
                 LIVE_SOURCE_ALERT_WINDOW_SECONDS,
-                LIVE_IOT_DEVICE_IPS, LIVE_MONITOR_IP, attacker_ips,
-                allowlist, protected_targets, interface_ip,
+                LIVE_IOT_DEVICE_IPS, effective_monitor_ip, attacker_ips,
+                allowlist, protected_targets, interface_ip, gateway_ip,
             )
             from dashboard.capture_manager import acquire_shared_capture
 
@@ -1240,11 +1581,27 @@ def main():
                     scan_distinct_hosts=LIVE_SCAN_DISTINCT_HOSTS,
                     scan_distinct_ports=LIVE_SCAN_DISTINCT_PORTS,
                     scan_window_seconds=LIVE_SCAN_WINDOW_SECONDS,
+                    brute_force_threshold=LIVE_BRUTE_FORCE_THRESHOLD,
+                    brute_force_window_seconds=LIVE_BRUTE_FORCE_WINDOW_SECONDS,
+                    flood_threshold=LIVE_FLOOD_THRESHOLD,
+                    flood_window_seconds=LIVE_FLOOD_WINDOW_SECONDS,
+                    flood_source_threshold=LIVE_FLOOD_SOURCE_THRESHOLD,
+                    slowloris_threshold=LIVE_SLOWLORIS_THRESHOLD,
+                    slowloris_window_seconds=LIVE_SLOWLORIS_WINDOW_SECONDS,
+                    slowloris_min_open_seconds=LIVE_SLOWLORIS_MIN_OPEN_SECONDS,
+                    arp_spoof_threshold=LIVE_ARP_SPOOF_THRESHOLD,
+                    arp_spoof_window_seconds=LIVE_ARP_SPOOF_WINDOW_SECONDS,
+                    vulnerability_scan_threshold=LIVE_VULNERABILITY_SCAN_THRESHOLD,
+                    vulnerability_scan_window_seconds=LIVE_VULNERABILITY_SCAN_WINDOW_SECONDS,
+                    os_scan_threshold=LIVE_OS_SCAN_THRESHOLD,
                     scan_allowlist=allowlist,
                     protected_targets=protected_targets,
+                    excluded_ips=(gateway_ip,) if gateway_ip else (),
                     attacker_ips=attacker_ips,
                     local_addresses=(interface_ip,) if interface_ip else (),
                     session_id=st.session_state["capture_session_id"],
+                    stall_timeout_seconds=LIVE_CAPTURE_STALL_SECONDS,
+                    max_restart_retries=LIVE_CAPTURE_MAX_RESTARTS,
                 )
                 shared_capture.arp_allowlist = allowlist
                 shared_capture.arp_denylist = denylist
@@ -1262,6 +1619,15 @@ def main():
             )
             st.session_state["live_capture"] = capture
             st.session_state["live_capture_config"] = capture_config
+            capture.network_resolution = {
+                "monitor_ip": network_resolution.monitor_ip,
+                "allowlist": [str(item) for item in allowlist],
+                "demo_hosts": [str(item) for item in demo_hosts],
+                "attacker_ips": list(attacker_ips),
+                "gateway_ip": gateway_ip,
+                "sources": network_resolution.sources,
+                "warnings": list(network_resolution.warnings),
+            }
             lgbm, shap_exp, llm_exp = ensure_models_loaded()
             if capture.error:
                 st.error(capture.error)
@@ -1269,18 +1635,34 @@ def main():
                 st.info(f"Capturing live packets on `{capture.interface}`; completed flows appear after {flow_timeout:g}s of inactivity.")
             stalled_seconds = capture.seconds_since_last_packet()
             if (
-                capture.running
+                capture.stalled
                 and stalled_seconds is not None
-                and stalled_seconds >= LIVE_CAPTURE_STALL_SECONDS
             ):
                 st.warning(
-                    f"Capture stalled: no packets in {int(stalled_seconds)} seconds."
+                    "Live capture is stalled: no packets have arrived in "
+                    f"{int(stalled_seconds)} seconds. The sniffer is being "
+                    "restarted automatically."
                 )
-            for rule in capture.poll_rule_alerts():
-                new_alert = make_rule_alert(rule)
-                _add_protected_target_explanation(new_alert, protected_targets)
-                new_alerts.append(new_alert)
-            for flow in capture.poll_completed():
+            if (
+                capture.metrics.get("packets_dropped_allowlist_miss", 0) >= 100
+                and capture.metrics.get("packets_accepted", 0) == 0
+            ):
+                st.warning(
+                    "Capture allowlist may be excluding all traffic: "
+                    "XAI_IDS_CAPTURE_ALLOWLIST does not match any accepted "
+                    "packets. Check the configured CIDR or selected demo host IPs."
+                )
+            if should_poll_live_updates(pause_live_updates):
+                for rule in capture.poll_rule_alerts():
+                    new_alert = make_rule_alert(rule)
+                    _add_protected_target_explanation(new_alert, protected_targets)
+                    new_alerts.append(new_alert)
+            completed_flows = (
+                capture.poll_completed()
+                if should_poll_live_updates(pause_live_updates)
+                else []
+            )
+            for flow in completed_flows:
                 src_ip, src_port = flow.forward_endpoint
                 endpoints = list(flow.key[:2])
                 dst_ip, dst_port = endpoints[0] if endpoints[0] != flow.forward_endpoint else endpoints[1]
@@ -1318,6 +1700,43 @@ def main():
                     alert["llm_summary"] = "Prediction unavailable; review service logs."
                     _add_protected_target_explanation(alert, protected_targets)
                     new_alerts.append(alert)
+        elif replay_mode:
+            if st.session_state.get("live_capture") is not None:
+                from dashboard.capture_manager import release_shared_capture
+
+                release_shared_capture(
+                    st.session_state["live_capture"].interface,
+                    st.session_state["capture_session_id"],
+                )
+                st.session_state["live_capture"] = None
+                st.session_state["live_capture_config"] = None
+            from dashboard.replay import iter_replay_rows, make_replay_alert
+
+            if st.session_state.get("replay_iterator_class") != replay_class:
+                st.session_state["replay_iterator_class"] = replay_class
+                st.session_state["replay_iterator"] = iter_replay_rows(
+                    class_name=replay_class,
+                    max_rows=1,
+                    scaler=st.session_state.get("scaler"),
+                )
+            try:
+                row = next(st.session_state["replay_iterator"])
+                st.session_state["replay_sequence"] += 1
+                replay_alert = make_replay_alert(
+                    row, st.session_state["replay_sequence"]
+                )
+                new_alerts.append(
+                    enrich_alert(
+                        replay_alert, lgbm, None, shap_exp, llm_exp,
+                    )
+                )
+            except StopIteration:
+                st.info(f"No held-out rows available for {replay_class}.")
+                st.session_state["replay_iterator"] = None
+            except Exception:
+                logger.exception("replay_inference_failed")
+                st.error(f"Replay could not load {replay_class}; check the dataset logs.")
+                st.session_state["replay_iterator"] = None
         elif demo_mode:
             if st.session_state.get("live_capture") is not None:
                 from dashboard.capture_manager import release_shared_capture
@@ -1358,6 +1777,19 @@ def main():
             if dedupe_ml_alert(alert, recent_ml_alerts):
                 continue
             alert.setdefault("alert_id", make_alert_id())
+            if alert.get("rule_alert") and alert.get("alert_update"):
+                replaced = False
+                for index, existing_alert in enumerate(st.session_state["alerts"]):
+                    if existing_alert.get("alert_id") == alert["alert_id"]:
+                        alert["alert_recorded_at"] = datetime.now().astimezone().isoformat(
+                            timespec="milliseconds"
+                        )
+                        st.session_state["alerts"][index] = alert
+                        persist_alert(alert, ROOT / "logs" / "alerts.sqlite")
+                        replaced = True
+                        break
+                if replaced:
+                    continue
             if alert.get("rule_alert"):
                 related_ids = set(alert.get("correlated_alert_ids") or ())
                 for related_alert in st.session_state["alerts"]:
@@ -1444,8 +1876,11 @@ def main():
                     if shared_alert.get("severity") == "Critical":
                         existing_alert["severity"] = "Critical"
                     persist_alert(existing_alert, ROOT / "logs" / "alerts.sqlite")
-        if len(st.session_state["alerts"]) > max_alerts:
-            st.session_state["alerts"] = st.session_state["alerts"][-max_alerts:]
+        st.session_state["alerts"] = retain_alerts(
+            st.session_state["alerts"],
+            max_alerts,
+            alert_hold_seconds,
+        )
         if st.session_state.get("live_capture") is not None:
             st.session_state["live_capture"].metrics["flows_withheld"] = st.session_state["n_withheld"]
             st.session_state["live_capture"].metrics["rule_alerts_raised"] = (
@@ -1453,7 +1888,8 @@ def main():
             )
             active_capture = st.session_state["live_capture"]
             capture_status = (
-                "running" if active_capture.running
+                "stalled" if active_capture.stalled
+                else "running" if active_capture.running
                 else "error" if active_capture.error else "stopped"
             )
             publish_capture_status(
@@ -1464,6 +1900,11 @@ def main():
                     "model_loaded": st.session_state["lgbm"] is not None,
                     "ood_reference_loaded": st.session_state["ood_guard"] is not None,
                     "last_packet_time": active_capture.last_packet_time,
+                    "seconds_since_last_packet": (
+                        active_capture.seconds_since_last_packet()
+                    ),
+                    "restart_count": active_capture.restart_count,
+                    "stall_restart_count": active_capture.stall_restart_count,
                     "alert_count": st.session_state["n_detected"],
                     "withheld_count": st.session_state["n_withheld"],
                     "capture_metrics": dict(active_capture.metrics),
@@ -1491,7 +1932,11 @@ def main():
 
         col_left, col_right = st.columns([2, 1])
         with col_left:
-            render_alert_stream(st.session_state["alerts"], st.session_state["view"])
+            render_alert_stream(
+                st.session_state["alerts"],
+                st.session_state["view"],
+                group_repeated_alerts=group_repeated_alerts,
+            )
         with col_right:
             render_global_shap()
             render_attack_distribution(st.session_state["alerts"])

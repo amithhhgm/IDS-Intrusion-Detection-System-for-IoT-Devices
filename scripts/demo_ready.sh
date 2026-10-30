@@ -18,6 +18,7 @@ load_env_file() {
         local key="${BASH_REMATCH[1]}"
         local value="${BASH_REMATCH[2]}"
         case "$key" in
+            CAPTURE_INTERFACE|MONITOR_IP|DEMO_HOSTS|CAPTURE_ALLOWLIST|\
             XAI_IDS_LIVE_CAPTURE_MODE|XAI_IDS_CAPTURE_INTERFACE|\
             XAI_IDS_CAPTURE_PROMISCUOUS|\
             XAI_IDS_MONITOR_IP|XAI_IDS_CAPTURE_ALLOWLIST|XAI_IDS_DEMO_HOSTS|\
@@ -26,6 +27,7 @@ load_env_file() {
             XAI_IDS_SCAN_DISTINCT_HOSTS|XAI_IDS_SCAN_DISTINCT_PORTS|\
             XAI_IDS_SCAN_WINDOW_SECONDS|XAI_IDS_SOURCE_ALERT_RATE_LIMIT|\
             XAI_IDS_SOURCE_ALERT_WINDOW_SECONDS|XAI_IDS_CAPTURE_STALL_SECONDS|\
+            XAI_IDS_CAPTURE_MAX_RESTARTS|\
             XAI_IDS_CONFIDENCE_THRESHOLD) ;;
             *) continue ;;
         esac
@@ -44,16 +46,42 @@ load_env_file() {
 }
 
 load_env_file
-unset XAI_IDS_DASHBOARD_PASSWORD_HASH XAI_IDS_SKIP_CAPABILITY_CHECK
+unset XAI_IDS_SKIP_CAPABILITY_CHECK
 
-interface="${INTERFACE:-${XAI_IDS_CAPTURE_INTERFACE:-wlp8s0}}"
-monitor_ip="${XAI_IDS_MONITOR_IP:-}"
-if [[ -z "$monitor_ip" ]] && command -v ip >/dev/null 2>&1; then
-    ipv4_line="$(ip -4 -o addr show dev "$interface" 2>/dev/null | awk 'NR == 1 {print $4}')"
-    monitor_ip="${ipv4_line%/*}"
+interface="${INTERFACE:-${CAPTURE_INTERFACE:-${XAI_IDS_CAPTURE_INTERFACE:-wlp8s0}}}"
+monitor_ip="${MONITOR_IP:-${XAI_IDS_MONITOR_IP:-}}"
+ipv4_line=""
+if command -v ip >/dev/null 2>&1; then
+    ipv4_line="$(ip -4 -o addr show dev "$interface" 2>/dev/null | awk 'NR == 1 {print $4}' || true)"
+    if [[ -z "$monitor_ip" ]]; then
+        monitor_ip="${ipv4_line%/*}"
+    fi
 fi
 monitor_ip="${monitor_ip:-<unknown>}"
-demo_hosts="${XAI_IDS_DEMO_HOSTS:-<none>}"
+capture_allowlist="${CAPTURE_ALLOWLIST:-${XAI_IDS_CAPTURE_ALLOWLIST:-}}"
+if [[ -n "${ipv4_line:-}" ]]; then
+    detected_network="$("$ROOT_DIR/venv/bin/python" -c \
+        'import ipaddress,sys; print(ipaddress.ip_interface(sys.argv[1]).network)' \
+        "$ipv4_line")"
+    if [[ -n "${XAI_IDS_MONITOR_IP:-}" && "$XAI_IDS_MONITOR_IP" != "${ipv4_line%/*}" ]]; then
+        printf 'WARNING: XAI_IDS_MONITOR_IP=%s is stale; using detected %s for this run.\n' \
+            "$XAI_IDS_MONITOR_IP" "${ipv4_line%/*}" >&2
+        monitor_ip="${ipv4_line%/*}"
+    fi
+    if [[ -z "$capture_allowlist" ]]; then
+        capture_allowlist="$detected_network"
+    elif ! CAPTURE_ALLOWLIST="$capture_allowlist" IPV4_ADDRESS="${ipv4_line%/*}" python3 - <<'PY'
+import ipaddress, os
+networks = [ipaddress.ip_network(item.strip(), strict=False) for item in os.environ["CAPTURE_ALLOWLIST"].split(",") if item.strip()]
+raise SystemExit(0 if any(ipaddress.ip_address(os.environ["IPV4_ADDRESS"]) in network for network in networks) else 1)
+PY
+    then
+        printf 'WARNING: XAI_IDS_CAPTURE_ALLOWLIST=%s is stale; using detected %s for this run.\n' \
+            "$capture_allowlist" "$detected_network" >&2
+        capture_allowlist="$detected_network"
+    fi
+fi
+demo_hosts="${DEMO_HOSTS:-${XAI_IDS_DEMO_HOSTS:-<none>}}"
 iot_devices="${XAI_IDS_IOT_DEVICE_IPS:-}"
 demo_hosts_only="${XAI_IDS_DEMO_HOSTS_ONLY:-true}"
 drop_public="${XAI_IDS_DROP_PUBLIC:-true}"
@@ -68,6 +96,7 @@ confidence_threshold="${XAI_IDS_CONFIDENCE_THRESHOLD:-0.70}"
 printf 'Effective demo settings:\n'
 printf '  interface: %s\n' "$interface"
 printf '  monitor IP: %s\n' "$monitor_ip"
+printf '  capture allowlist: %s\n' "${capture_allowlist:-<none>}"
 printf '  demo hosts: %s\n' "$demo_hosts"
 printf '  protected IoT IPs: %s\n' "${iot_devices:-<none>}"
 if [[ -n "$iot_devices" ]]; then
@@ -223,7 +252,7 @@ preflight_output="$(bash "$ROOT_DIR/scripts/check_live_capture.sh" 2>&1)"
 preflight_status=$?
 set -e
 printf '%s\n' "$preflight_output" \
-    | sed -E '/XAI_IDS_DASHBOARD_PASSWORD_HASH/d; /^One-time fix:/d'
+    | sed -E '/^One-time fix:/d'
 
 verdict=""
 if [[ "$ui_ready" != true ]]; then

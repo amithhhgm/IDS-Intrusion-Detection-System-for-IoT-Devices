@@ -45,9 +45,8 @@ fi
 printf 'Fake preflight passed\\n'
 '''
     )
-    (scripts_dir / "check_live_capture.sh").chmod(0o755)
+    (scripts_dir / "check_live_capture.sh").chmod(0o755    )
     (project / ".env").write_text(
-        "XAI_IDS_DASHBOARD_PASSWORD_HASH=fake-ready-secret\n"
         "XAI_IDS_CAPTURE_INTERFACE=fake0\n"
         "XAI_IDS_MONITOR_IP=198.51.100.10\n"
         "XAI_IDS_DEMO_HOSTS=198.51.100.10\n"
@@ -99,7 +98,7 @@ def _run_demo_ready(
     }))
     environment = os.environ.copy()
     for key in (
-        "XAI_IDS_DASHBOARD_PASSWORD_HASH", "XAI_IDS_CAPTURE_INTERFACE",
+        "XAI_IDS_CAPTURE_INTERFACE",
         "XAI_IDS_MONITOR_IP", "XAI_IDS_DEMO_HOSTS", "XAI_IDS_DEMO_HOSTS_ONLY",
         "XAI_IDS_DROP_PUBLIC", "XAI_IDS_OOD_THRESHOLD",
         "XAI_IDS_SCAN_DISTINCT_HOSTS", "XAI_IDS_SCAN_DISTINCT_PORTS",
@@ -141,7 +140,6 @@ def test_demo_ready_reports_ready_with_effective_settings_and_no_secret(tmp_path
     assert "withheld-flows counter: confirmed" in result.stdout
     assert "production baseline: capture working; flows=0" in result.stdout
     assert "stress baseline: passed (50 flows; zero shown ML/rule alerts" in result.stdout
-    assert "fake-ready-secret" not in result.stdout + result.stderr
 
 
 def test_demo_ready_reports_least_privilege_option_when_capability_missing(tmp_path):

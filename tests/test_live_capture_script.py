@@ -37,7 +37,7 @@ def test_live_capture_script_uses_venv_python():
     assert "sudo nmap" not in result.stdout
 
 
-def test_live_capture_preflight_fails_with_one_line_on_monitor_ip_mismatch():
+def test_live_capture_preflight_warns_and_uses_detected_monitor_ip_on_mismatch():
     env = os.environ.copy()
     env["INTERFACE"] = "lo"
     env["XAI_IDS_MONITOR_IP"] = "192.0.2.99"
@@ -52,14 +52,13 @@ def test_live_capture_preflight_fails_with_one_line_on_monitor_ip_mismatch():
         check=False,
     )
 
-    assert result.returncode != 0
-    assert result.stdout == ""
-    assert result.stderr.splitlines() == [
-        "ERROR: configured monitor IP does not match the IPv4 address on capture interface lo."
-    ]
+    assert result.returncode == 0
+    assert "IPv4: 127.0.0.1" in result.stdout
+    assert "Monitor IP: 127.0.0.1" in result.stdout
+    assert "XAI_IDS_MONITOR_IP=192.0.2.99 is stale" in result.stderr
 
 
-def test_live_capture_script_requires_demo_hosts_when_demo_only_requested():
+def test_live_capture_script_uses_monitor_as_dynamic_default_target():
     env = os.environ.copy()
     env["INTERFACE"] = "lo"
     env["XAI_IDS_MONITOR_IP"] = "127.0.0.1"
@@ -152,7 +151,6 @@ def test_live_capture_script_loads_dotenv_safely_with_environment_precedence(tmp
     (python_dir / "python").symlink_to(sys.executable)
     marker = tmp_path / "preflight-env-code-ran"
     (project / ".env").write_text(
-        "XAI_IDS_DASHBOARD_PASSWORD_HASH=fake-secret-sentinel\n"
         "XAI_IDS_CAPTURE_INTERFACE=lo\n"
         "XAI_IDS_MONITOR_IP=127.0.0.1\n"
         "XAI_IDS_CAPTURE_ALLOWLIST=file-allowlist\n"
@@ -172,7 +170,7 @@ def test_live_capture_script_loads_dotenv_safely_with_environment_precedence(tmp
     )
     environment = os.environ.copy()
     for key in (
-        "INTERFACE", "XAI_IDS_PYTHON", "XAI_IDS_DASHBOARD_PASSWORD_HASH",
+        "INTERFACE", "XAI_IDS_PYTHON",
         "XAI_IDS_CAPTURE_INTERFACE", "XAI_IDS_MONITOR_IP",
         "XAI_IDS_CAPTURE_ALLOWLIST", "XAI_IDS_DEMO_HOSTS",
         "XAI_IDS_ATTACKER_IPS", "XAI_IDS_DEMO_HOSTS_ONLY",
@@ -213,7 +211,6 @@ def test_live_capture_script_loads_dotenv_safely_with_environment_precedence(tmp
     assert "Live capture mode: true" in result.stdout
     assert "Demo hosts only: true" in result.stdout
     assert "single IP addresses, not CIDRs" in result.stderr
-    assert "fake-secret-sentinel" not in result.stdout + result.stderr
     assert not marker.exists()
 
 

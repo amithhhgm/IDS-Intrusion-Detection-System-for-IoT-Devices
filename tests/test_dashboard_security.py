@@ -1,24 +1,19 @@
-"""Streamlit dashboard authentication tests."""
-
-import hashlib
-import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from dashboard.app import login_attempts_locked_out, verify_dashboard_password
-
-
-def test_dashboard_password_requires_matching_hash():
-    configured = hashlib.sha256(b"correct-password").hexdigest()
-
-    assert verify_dashboard_password("correct-password", configured)
-    assert not verify_dashboard_password("wrong-password", configured)
-    assert not verify_dashboard_password("correct-password", None)
+ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_login_attempts_enforce_five_failures_per_five_minutes():
-    failures = [100.0, 110.0, 120.0, 130.0, 140.0]
-    assert login_attempts_locked_out(failures, now=200.0)
-    assert not login_attempts_locked_out(failures, now=441.0)
-    assert failures == []
+def test_streamlit_dashboard_has_no_password_login_gate():
+    source = (ROOT / "dashboard" / "app.py").read_text()
+
+    assert "require_dashboard_login" not in source
+    assert "dashboard_login" not in source
+    assert "XAI_IDS_DASHBOARD_PASSWORD_HASH" not in source
+
+
+def test_docker_dashboard_does_not_require_a_password_hash():
+    compose = (ROOT / "docker-compose.yml").read_text()
+
+    assert "XAI_IDS_DASHBOARD_PASSWORD_HASH" not in compose
+    assert "server.address=0.0.0.0" in compose

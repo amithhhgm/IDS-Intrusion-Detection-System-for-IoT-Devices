@@ -37,7 +37,6 @@ services:
     image: xai-ids-service:local
     command: ["streamlit", "run", "dashboard/app.py", "--server.address=0.0.0.0", "--server.port=8501"]
     environment:
-      XAI_IDS_DASHBOARD_PASSWORD_HASH: ${XAI_IDS_DASHBOARD_PASSWORD_HASH:?Set XAI_IDS_DASHBOARD_PASSWORD_HASH}
       XAI_IDS_CAPTURE_STATUS_PATH: /run/xai-ids/capture_status.json
       XAI_IDS_LOG_LEVEL: ${XAI_IDS_LOG_LEVEL:-INFO}
       XAI_IDS_CAPTURE_BPF: ${XAI_IDS_CAPTURE_BPF:-}

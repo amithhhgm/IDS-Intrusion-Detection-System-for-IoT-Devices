@@ -46,6 +46,8 @@ def test_live_config_accepts_valid_fake_values():
         ("ood_threshold", 1.1, "between 0 and 1"),
         ("flow_timeout", float("inf"), "between 5 and 3600"),
         ("scan_distinct_hosts", 0, "between 1 and 1000"),
+        ("arp_spoof_threshold", 0, "ARP spoof threshold must be between 1 and 1000000"),
+        ("arp_spoof_window_seconds", 0, "ARP spoof window seconds must be between 0.1 and 3600"),
         ("drop_public", "true", "must be a boolean"),
         ("capture_promiscuous", "false", "must be a boolean"),
     ],
@@ -378,6 +380,90 @@ def test_capture_restarts_after_failure_and_stops_gracefully(monkeypatch):
     assert not capture.running
 
 
+def test_raw_ip_interface_uses_l3_socket_and_parses_ip_packets(monkeypatch, tmp_path):
+    import scapy.sendrecv
+    from scapy.all import IP, TCP
+    from dashboard.live_capture import LivePacketCapture
+
+    capture = LivePacketCapture(
+        interface="tailscale0",
+        address_filter=lambda source, destination: True,
+        restart_backoff_seconds=0.001,
+        max_restart_backoff_seconds=0.01,
+        lock_directory=str(tmp_path),
+    )
+    calls = []
+
+    def fake_sniff(**kwargs):
+        calls.append(kwargs)
+        packet = IP(src="100.97.176.59", dst="100.71.117.121") / TCP(
+            sport=40000, dport=22, flags="S"
+        )
+        packet.time = 1.0
+        kwargs["prn"](packet)
+        capture._stop.set()
+
+    monkeypatch.setattr(scapy.sendrecv, "sniff", fake_sniff)
+    capture.start()
+    capture._thread.join(timeout=2)
+    capture.stop()
+
+    assert calls
+    from scapy.supersocket import L3RawSocket
+    assert calls[0]["L2socket"] is L3RawSocket
+    assert capture.metrics["packets_accepted"] == 1
+    completed = capture.poll_completed()
+    assert len(completed) == 1
+    assert completed[0].forward_endpoint == ("100.97.176.59", 40000)
+
+
+def test_scan_state_survives_repeated_capture_restart_cycles(monkeypatch, tmp_path):
+    import ipaddress
+    import scapy.sendrecv
+    from scapy.all import IP, TCP
+    from dashboard.live_capture import LivePacketCapture
+
+    capture = LivePacketCapture(
+        interface="tailscale0",
+        scan_distinct_hosts=20,
+        scan_distinct_ports=10,
+        scan_window_seconds=2.0,
+        scan_allowlist=(ipaddress.ip_network("100.64.0.0/10"),),
+        protected_targets=("100.71.117.121",),
+        address_filter=lambda source, destination: True,
+        restart_backoff_seconds=0.001,
+        max_restart_backoff_seconds=0.01,
+        lock_directory=str(tmp_path),
+    )
+    cycles = [
+        range(3),
+        range(3, 7),
+        range(7, 11),
+    ]
+
+    def fake_sniff(**kwargs):
+        cycle = cycles.pop(0)
+        for index in cycle:
+            packet = IP(src="100.97.176.59", dst="100.71.117.121") / TCP(
+                sport=40000 + index, dport=1000 + index, flags="S"
+            )
+            packet.time = 1.0 + index * 0.1
+            kwargs["prn"](packet)
+        if cycles:
+            raise OSError("simulated socket restart")
+        capture._stop.set()
+
+    monkeypatch.setattr(scapy.sendrecv, "sniff", fake_sniff)
+    capture.start()
+    capture._thread.join(timeout=2)
+    capture.stop()
+
+    alerts = capture.poll_rule_alerts()
+    assert len(alerts) == 1
+    assert alerts[0]["distinct_count"] == 11
+    assert capture.restart_count == 2
+
+
 def test_capture_stall_age_uses_start_time_until_first_packet():
     from dashboard.live_capture import LivePacketCapture
 
@@ -386,6 +472,49 @@ def test_capture_stall_age_uses_start_time_until_first_packet():
     assert capture.seconds_since_last_packet(now=135.0) == 35.0
     capture.last_packet_time = 130.0
     assert capture.seconds_since_last_packet(now=135.0) == 5.0
+
+
+def test_capture_watchdog_marks_stall_and_requests_one_restart():
+    from dashboard.live_capture import LivePacketCapture
+
+    capture = LivePacketCapture(
+        interface="fake0",
+        stall_timeout_seconds=10.0,
+        max_restart_retries=2,
+    )
+    capture.running = True
+    capture.started_at = 100.0
+
+    assert capture._check_for_stall(now=111.0)
+    assert capture.stalled
+    assert capture._restart_requested.is_set()
+    assert capture.restart_count == 0
+
+    capture._restart_requested.clear()
+    capture.stall_restart_count = 1
+    assert capture._check_for_stall(now=112.0)
+    assert capture._restart_requested.is_set()
+
+
+def test_capture_watchdog_stops_requesting_after_max_restarts():
+    from dashboard.live_capture import LivePacketCapture
+
+    capture = LivePacketCapture(
+        interface="fake0",
+        stall_timeout_seconds=10.0,
+        max_restart_retries=1,
+    )
+    capture.running = True
+    capture.started_at = 100.0
+    capture.stall_restart_count = 1
+
+    assert capture._check_for_stall(now=111.0)
+    assert capture.stalled
+    assert not capture._restart_requested.is_set()
+
+    capture.last_packet_time = 112.0
+    assert not capture._check_for_stall(now=113.0)
+    assert not capture.stalled
 
 
 def test_capture_status_is_available_for_health_checks(tmp_path):
@@ -401,6 +530,31 @@ def test_capture_status_is_available_for_health_checks(tmp_path):
     }
     publish_capture_status(status_path, status)
     assert read_capture_status(status_path) == status
+
+
+def test_capture_status_concurrent_writes_do_not_collide(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from dashboard.production import publish_capture_status, read_capture_status
+
+    status_path = tmp_path / "capture_status.json"
+
+    def publish(index):
+        publish_capture_status(
+            status_path,
+            {
+                "capture_status": "running",
+                "last_packet_time": float(index),
+                "alert_count": index,
+            },
+        )
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        list(executor.map(publish, range(100)))
+
+    status = read_capture_status(status_path)
+    assert status["capture_status"] == "running"
+    assert 0 <= status["alert_count"] < 100
 
 
 def test_capture_status_path_can_be_shared_between_containers(tmp_path, monkeypatch):

@@ -9,6 +9,7 @@ import os
 import re
 import sqlite3
 import threading
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
@@ -262,9 +263,26 @@ def export_alerts(database_path: Path, export_format: str) -> str:
 def publish_capture_status(status_path: Path, status: dict[str, Any]) -> None:
     """Atomically publish the dashboard capture state for the API health endpoint."""
     status_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = status_path.with_name(f".{status_path.name}.tmp")
-    temporary.write_text(json.dumps(status, sort_keys=True), encoding="utf-8")
-    os.replace(temporary, status_path)
+    temporary_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=status_path.parent,
+            prefix=f".{status_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary:
+            temporary_name = temporary.name
+            json.dump(status, temporary, sort_keys=True)
+        os.replace(temporary_name, status_path)
+        temporary_name = None
+    finally:
+        if temporary_name is not None:
+            try:
+                os.unlink(temporary_name)
+            except FileNotFoundError:
+                pass
 
 
 def read_capture_status(status_path: Path) -> dict[str, Any]:

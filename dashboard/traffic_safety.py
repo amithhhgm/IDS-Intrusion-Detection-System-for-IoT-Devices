@@ -63,6 +63,25 @@ def combine_host_networks(*host_lists: tuple) -> tuple:
     return tuple(combined)
 
 
+def effective_capture_allowlist(
+    configured: tuple,
+    interface_network: object | None,
+    *,
+    demo_hosts_only: bool,
+    demo_hosts: tuple = (),
+) -> tuple:
+    """Resolve the packet allowlist without excluding selected demo hosts."""
+    if demo_hosts_only:
+        networks = list(configured)
+        for host in demo_hosts:
+            if host not in networks:
+                networks.append(host)
+        return tuple(networks)
+    if configured:
+        return configured
+    return (interface_network,) if interface_network is not None else ()
+
+
 def _matches_any(address, networks: tuple) -> bool:
     for network in networks:
         if address.version == network.version and address in network:

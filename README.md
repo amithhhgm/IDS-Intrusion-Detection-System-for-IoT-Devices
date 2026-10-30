@@ -169,38 +169,11 @@ From a visible VS Code terminal at the repository root, run:
 ./scripts/run_dashboard.sh
 ```
 
-If the hash is not configured, the launcher prompts silently for the dashboard
-password only when stdin is a terminal. It computes the SHA-256 hex digest in
-memory and does not save the password or digest. Non-interactive launches fail
-immediately unless the hash is configured in the environment or `.env`.
-
-To configure a persistent hash, generate one in your own terminal (the password
-is not echoed):
-
-```bash
-python3 -c 'import getpass,hashlib; print(hashlib.sha256(getpass.getpass("Dashboard password: ").encode()).hexdigest())'
-```
-
-Put the resulting 64-character hex digest in the gitignored `.env` file, not
-`.env.example`:
-
-```dotenv
-XAI_IDS_DASHBOARD_PASSWORD_HASH=<sha256-hex-digest>
-```
-
-If the password is unknown, reset it from a visible interactive terminal:
-
-```bash
-./scripts/run_dashboard.sh --reset-password
-```
-
-Enter the new password twice. The launcher stores only its SHA-256 hex digest
-in `.env`, preserves other lines, sets the file mode to `600`, and then starts
-| `XAI_IDS_MONITOR_IP` | interface address | Monitor host address, validated separately from protected IoT IPs. |
-the dashboard. It aborts without changing `.env` when input is non-interactive,
-empty, or mismatched. If `XAI_IDS_DASHBOARD_PASSWORD_HASH` is already exported,
-the launcher warns because that environment value overrides `.env`; run
-`unset XAI_IDS_DASHBOARD_PASSWORD_HASH` in that shell before future launches.
+The dashboard has no login page or built-in authentication. The local launcher
+uses Streamlit's localhost binding by default. If you change its bind address
+or use Docker, restrict access with a trusted network boundary or an
+authenticated reverse proxy; do not expose the unauthenticated dashboard to
+untrusted networks. The API remains separately protected by its API key.
 
 The dashboard launcher does not grant packet-capture capabilities. For live
 capture, use the provided non-root systemd unit or the Docker option below;
@@ -223,8 +196,9 @@ denylist drops it when either endpoint matches.
 | Environment setting | Default | Purpose |
 | --- | --- | --- |
 | `XAI_IDS_CAPTURE_BPF` | empty | Optional Scapy/libpcap BPF expression. |
+| `XAI_IDS_MONITOR_IP` | detected interface address | Optional override for the monitor host address. Empty values are auto-detected and stale values are warned about and replaced for the current run. |
 | `XAI_IDS_CAPTURE_PROMISCUOUS` | `false` | Request promiscuous capture; requires NET_ADMIN, so keep disabled in the NET_RAW-only Docker option. |
-| `XAI_IDS_CAPTURE_ALLOWLIST` | empty | Only keep flows matching an endpoint; when empty, use the current capture-interface subnet dynamically. |
+| `XAI_IDS_CAPTURE_ALLOWLIST` | detected interface subnet | Optional override for packet scope. Empty values use the current capture-interface subnet; stale values are warned about and replaced for the current run. With Demo hosts only enabled, selected exact demo host IPs are automatically added as `/32` entries. |
 | `XAI_IDS_CAPTURE_DENYLIST` | empty | Drop flows matching either endpoint. |
 | `XAI_IDS_CAPTURE_BROADCAST_CIDRS` | `255.255.255.255/32` | Broadcast IPs/networks to drop, including directed broadcasts. |
 | `XAI_IDS_DROP_PUBLIC` | `true` | Also drop flows with public endpoints. |
@@ -234,13 +208,30 @@ denylist drops it when either endpoint matches.
 | `XAI_IDS_SCAN_DISTINCT_HOSTS` | `5` | Rule heuristic host-discovery threshold per source. |
 | `XAI_IDS_SCAN_DISTINCT_PORTS` | `10` | Rule heuristic port threshold on one destination host. |
 | `XAI_IDS_SCAN_WINDOW_SECONDS` | `2.0` | Sliding window for live scan heuristic counters. |
+| `XAI_IDS_BRUTE_FORCE_THRESHOLD` | `5` | TCP SYN attempts to one destination port required for a repeated-connection alert. |
+| `XAI_IDS_BRUTE_FORCE_WINDOW_SECONDS` | `10.0` | Sliding window for repeated connection attempts. |
+| `XAI_IDS_FLOOD_THRESHOLD` | `100` | Packets in the flood window required for high-rate UDP/TCP/HTTP/ICMP and incomplete SYN-flood rules. SYN flood also requires at least 80% of matured attempts to remain incomplete after a 1-second handshake grace period. |
+| `XAI_IDS_FLOOD_WINDOW_SECONDS` | `2.0` | Sliding window for high-rate flood rules. |
+| `XAI_IDS_FLOOD_SOURCE_THRESHOLD` | `3` | Distinct sources required to label a flood as DDoS rather than DoS. |
+| `XAI_IDS_SLOWLORIS_THRESHOLD` | `10` | Aged, established, incomplete HTTP connections required for the SlowLoris heuristic. |
+| `XAI_IDS_SLOWLORIS_WINDOW_SECONDS` | `30.0` | Alert update window for incomplete slow HTTP connections; currently open qualifying connections remain counted even if their initial SYN is older. |
+| `XAI_IDS_SLOWLORIS_MIN_OPEN_SECONDS` | `5.0` | Minimum time a connection must stay open after its handshake without FIN/RST or a complete HTTP header to count; filters quick half-open scan connections. |
+| `XAI_IDS_ARP_SPOOF_THRESHOLD` | `3` | Repeated conflicting ARP replies for the same claimed IP and recipient required to alert; unsolicited replies corroborate a conflict but do not alert on their own. |
+| `XAI_IDS_ARP_SPOOF_WINDOW_SECONDS` | `10.0` | Sliding window for repeated conflicting claims. Requiring three conflicts in ten seconds avoids alerting on a one-off legitimate binding change; replies that are also unsolicited strengthen the evidence. |
+| `XAI_IDS_VULNERABILITY_SCAN_THRESHOLD` | `30` | Varied probe packets on one target used to identify a vulnerability-scan pattern. |
+| `XAI_IDS_VULNERABILITY_SCAN_WINDOW_SECONDS` | `30.0` | Documented observation window for vulnerability scans; packet heuristics remain bounded by the live source window. |
+| `XAI_IDS_OS_SCAN_THRESHOLD` | `5` | Maximum distinct ports for the conservative OS-fingerprint probe refinement. |
 | `XAI_IDS_SOURCE_ALERT_RATE_LIMIT` | `20` | Maximum ML alerts per source in the configured rate window. |
 | `XAI_IDS_SOURCE_ALERT_WINDOW_SECONDS` | `60.0` | Per-source ML alert rate-limit window. |
-| `XAI_IDS_CAPTURE_STALL_SECONDS` | `30` | Seconds without a packet before the visible stalled-capture warning. |
+| `XAI_IDS_CAPTURE_STALL_SECONDS` | `10` | Seconds without a packet before the capture is marked stalled and the sniffer socket is restarted. |
+| `XAI_IDS_ALERT_HOLD_SECONDS` | `60` | Minimum seconds an alert card remains visible; the sidebar can override this and Clear alerts removes cards immediately. |
+| `XAI_IDS_LIVE_MODEL_PATH` | empty | Optional path to `saved_models/live_lightgbm_model.pkl`; empty keeps the CICIoT2023 model. |
+| `XAI_IDS_CAPTURE_MAX_RESTARTS` | `5` | Maximum consecutive watchdog restarts before capture remains stalled for operator attention. |
 | `XAI_IDS_ATTACKER_IPS` | empty | Optional attacker laptop IP address(es), each a single IP. |
 | `XAI_IDS_IOT_DEVICE_IPS` | empty | Protected IoT device IPs, comma-separated exact addresses; CIDRs are rejected. |
 | `XAI_IDS_DEMO_HOSTS` | current monitor IP | Backward-compatible individual IP addresses admitted by the demo-host filter; CIDRs are rejected. |
 | `XAI_IDS_DEMO_HOSTS_ONLY` | `true` | Drop flows unless source or destination matches a configured demo host. |
+| `CAPTURE_INTERFACE` | auto-detected | Optional interface override. Leave unset for the existing auto-detection behavior; set to `tailscale0` for a Tailscale demo. |
 | `XAI_IDS_OOD_THRESHOLD` | `0.10` | Fraction of features outside training p01-p99 that withholds classification. |
 
 The live-safe defaults enable **Demo hosts only**, **Drop public endpoints**,
@@ -268,9 +259,9 @@ tests that cannot exercise packet-capture capabilities. Do not put it in
 NET_RAW-only container.
 
 The VS Code `python.terminal.useEnvFile` setting is not needed for this project
-and should stay off. `scripts/run_dashboard.sh` reads the gitignored `.env`
-itself; enabling terminal injection would expose the dashboard password hash
-in every integrated terminal.
+and should stay off. `scripts/run_dashboard.sh` reads selected non-secret
+capture settings from `.env`; keep API keys and other credentials out of
+terminal output and logs.
 
 Source-IP windowing is optional in the live-mode sidebar and defaults off. A
 window closes at the configured packet count or elapsed-time limit, whichever
@@ -290,6 +281,15 @@ and CSV exports retain the counted targets (up to 20 addresses in the alert
 target list). These are heuristics, not a trained detector, and do not
 recommend blocking.
 
+The rule layer also emits **repeated connection attempts** (`credential_access /
+brute-force`) when one source sends at least five new TCP SYN attempts to the
+same destination and port within the ten-second default window. The threshold
+and window are configurable with `XAI_IDS_BRUTE_FORCE_THRESHOLD` and
+`XAI_IDS_BRUTE_FORCE_WINDOW_SECONDS`. Responses and SYN-ACK packets are not
+counted, and gateway or excluded addresses are ignored. These alerts map to
+MITRE ATT&CK **T1110 Brute Force** and remain advisory; they do not recommend
+automatic blocking.
+
 Port-scan evidence counts UDP probes that do not match a recent outbound
 monitor flow and TCP SYN packets without ACK. TCP ACK/RST/SYN-ACK responses and
 UDP responses matching the reverse of an outbound flow are excluded. The
@@ -298,6 +298,43 @@ bounded least-recently-used table with a 60-second default TTL; callers can
 configure the TTL and maximum entries on `LivePacketCapture`. This prevents
 ordinary replies to the monitor's own requests from being presented as scans,
 without changing the port threshold or its two-second window.
+
+RST/FIN flood evidence excludes a TCP RST when a matching SYN on the reversed
+TCP 4-tuple was observed in the preceding 60 seconds (the default live-flow
+timeout), which avoids treating normal closed-port scan responses as a flood.
+PSH+ACK flood evidence likewise excludes packets on a recently completed
+three-way handshake. Unmatched RST/FIN and PSH+ACK traffic remains eligible
+under the existing flood threshold and window.
+
+SlowLoris evidence counts only established TCP connections that remain open
+for at least five seconds after an HTTP request method has been observed, but
+before the request headers complete, and without FIN/RST. The five-second
+default filters fast SYN-scan half-open connections; configure it with
+`XAI_IDS_SLOWLORIS_MIN_OPEN_SECONDS`. Encrypted HTTPS request headers are not
+inspectable in passive capture, so only visible HTTP request data contributes.
+Open, incomplete candidates remain tracked until they close or complete, so
+slow header traffic can still qualify after a connection has been open for
+longer than the alert update window. Reply-classified ACK and request packets
+update the handshake state and SlowLoris evidence without entering unrelated
+rule counters.
+
+SYN-flood evidence is counted only after a one-second handshake grace period.
+At least the configured flood packet threshold must remain incomplete, and
+those incomplete attempts must make up at least 80% of matured attempts. This
+avoids classifying a burst of normally completed connection handshakes as a
+SYN flood.
+
+The `MITM-ArpSpoofing` rule processes ARP `is-at` replies separately from ARP
+`who-has` sweep detection. It compares each claimed IP/MAC pair to a previously
+observed binding, retaining that baseline for up to one hour. Three conflicting
+replies for the same claimed IP and recipient within the default 10-second
+window are required; stable solicited replies and a one-off MAC change do not
+alert. Three repeated unsolicited replies can also alert even if no prior
+binding was seen, since unsolicited replies are independently suspicious. When
+a reply is both conflicting and unsolicited, it contributes a second evidence
+point, increasing the evidence-strength ratio without changing the displayed
+reply count. Request/reply matching uses a two-second window. Recommendations
+are advisory only; the IDS does not automatically block or alter ARP entries.
 
 Within Streamlit, browser sessions share one capture and rule detector for the
 selected interface. A non-blocking OS-level interface lock makes a second
@@ -426,6 +463,18 @@ written to a size-capped rotating JSONL audit file, without packet payloads.
 Structured application logs are rotating JSONL and redact common secret
 assignment patterns.
 
+#### CICIoT2023 replay mode
+
+The sidebar's **Replay CICIoT2023 test rows** mode streams deterministic held-out
+rows from the selected CICIoT2023 class through the existing LightGBM, SHAP, and
+alert-card pipeline. It supports `Backdoor_Malware`, `BrowserHijacking`,
+`CommandInjection`, `DNS_Spoofing`, `SqlInjection`, `XSS`, `Uploading_Attack`,
+the three Mirai flood folders, both CICIoT fragmentation folders, and
+`Benign_Final` as a control. Replay rows come from the 20% held-out split;
+SMOTE-ENN is never applied to them. Each card is labeled **Replay** and shows
+the ground-truth class separately from the model's predicted class and
+confidence. The model and its evaluation metrics are not changed.
+
 #### Live demo checklist
 
 1. Close background apps that create unrelated network traffic.
@@ -448,13 +497,17 @@ assignment patterns.
    **Possible port scan (rule-based)**, identifying the protected host and
    counted ports.
 
-3. Host discovery from the monitor laptop itself (unicast probes to other hosts):
+3. If testing IP-based host discovery, use an authorized lab-generated pattern
+   from the monitor or a visible in-path source; expected label:
+   **Possible host discovery (rule-based)**.
 
-```bash
-sudo nmap -sn --disable-arp-ping -PE -PS80,443 -T4 172.20.10.0/28
-```
-
-Expected result: a live alert with **Rule | Live** and the text **Possible host discovery (rule-based)** in the explanation, showing the number of hosts contacted within the 2-second sliding window.
+The rule layer also names distinguishable CICIoT2023 patterns: ICMP
+`Recon-PingSweep`, conservative `Recon-OSScan` probe shapes, and
+`VulnerabilityScan` high-volume varied probes. Ambiguous reconnaissance remains
+`Possible port scan` rather than being guessed. High-rate traffic is classified
+as DoS or DDoS based on the configured distinct-source threshold and includes
+SYN, UDP, TCP, HTTP, ICMP, ACK/PSH-ACK/RST-FIN, and SlowLoris signatures.
+All rule recommendations are advisory; the IDS does not block automatically.
 
 3. Troubleshooting:
 
@@ -496,6 +549,44 @@ traffic was observed during that window. The IP host-discovery rule remains
 LAN-scoped; port-scan counts apply only to configured protected targets, and
 ARP sweep detection continues to inspect broadcast ARP requests.
 
+### Build a live-flow training set
+
+The live recorder uses the dashboard's Scapy capture filters, `FlowAssembler`,
+and the same 78-feature `Flow.to_features()` extractor. Capture permission
+must already be available; the recorder does not run `sudo`.
+
+Record one labelled attack at a time:
+
+```bash
+./venv/bin/python scripts/record_live_flows.py \
+  --label PortScan --duration 60 --attacker-ip 192.168.1.42
+```
+
+Record ordinary traffic without an attacker source filter:
+
+```bash
+./venv/bin/python scripts/record_live_flows.py \
+  --label Benign --duration 300 --benign
+```
+
+Each command appends completed flows, timestamps, source IP, and the class
+name to `data/live_flows/<label>.parquet`. Repeat for every attack class you
+want in the live model. At least two rows per class are required for the
+stratified training split.
+
+Train and inspect the per-class metrics and confusion matrix:
+
+```bash
+./venv/bin/python scripts/train_live_model.py
+```
+
+This writes `saved_models/live_lightgbm_model.pkl`, `live_scaler.pkl`,
+`live_ood_reference.pkl`, and `live_label_mapping.json`. The OOD reference is
+fitted from the raw live training split. To use these artifacts in live mode,
+set `XAI_IDS_LIVE_MODEL_PATH=saved_models/live_lightgbm_model.pkl` and restart
+the dashboard. Replay/default mode continues to use the CICIoT2023 artifacts
+when this setting is empty.
+
 ### Service security configuration
 
 The FastAPI prediction, explanation, model-info, and global-importance routes
@@ -505,18 +596,18 @@ at 16 KiB and rate-limited to 30 requests per minute by default. Adjust these
 values with `XAI_IDS_MAX_REQUEST_BYTES`, `XAI_IDS_RATE_LIMIT_REQUESTS`, and
 `XAI_IDS_RATE_LIMIT_WINDOW_SECONDS` when deploying behind a production gateway.
 
-The Streamlit dashboard fails closed unless `XAI_IDS_DASHBOARD_PASSWORD_HASH` is
-set to the SHA-256 hex digest of the dashboard password. For example:
+The Streamlit dashboard has no built-in login. Restrict it to trusted users
+through network controls or an authenticated reverse proxy before using a
+non-local bind address. The API continues to require its own key:
 
 ```bash
 export XAI_IDS_API_KEY='set-this-in-a-secret-manager'
-export XAI_IDS_DASHBOARD_PASSWORD_HASH="$(printf '%s' 'use-a-secret-manager' | sha256sum | cut -d' ' -f1)"
 ```
 
-Use TLS, a reverse proxy, secret-manager-backed environment variables, and an
-external rate limiter for internet-facing deployments. The built-in in-memory
-limiter is process-local and is defense in depth, not a replacement for gateway
-controls.
+Use TLS, a reverse proxy with authentication, secret-manager-backed
+environment variables, and an external rate limiter for deployments reachable
+outside a trusted local network. The built-in API limiter is process-local and
+is defense in depth, not a replacement for gateway controls.
 
 ### API load testing
 
@@ -542,13 +633,18 @@ process, or replaced with a real certificate for non-local testing.
 
 ### Container deployment
 
-The API and authenticated dashboard can be built and started with Docker Compose:
+The API and unauthenticated dashboard can be built and started with Docker Compose:
 
 ```bash
 cp .env.example .env
 # Replace the values in .env with secret-manager-provided values.
 docker compose up --build
 ```
+
+The dashboard container is reachable through the HTTPS proxy without a
+dashboard login. Configure network access controls or place an authenticated
+gateway in front of it before exposing it beyond a trusted network. The API
+still requires `XAI_IDS_API_KEY`.
 
 The image does not contain trained artifacts. The `saved_models/` directory is
 mounted read-only into the API and dashboard containers, and startup refuses to
@@ -641,8 +737,8 @@ The random state is `42`. Configuration lives in `config.py`, including row caps
 
 ### Start and stop
 
-- For dashboard-only/demo use, set the dashboard password hash in a private
-  `.env` file and run `./scripts/run_dashboard.sh`. The API can be started
+- For dashboard-only/demo use, run `./scripts/run_dashboard.sh`; it starts
+  without a login and binds locally by default. The API can be started
   separately with `./venv/bin/uvicorn dashboard.api:app --host 127.0.0.1 --port 8000`.
 - For live capture, use the reviewed systemd unit or Docker Compose deployment
   described above; do not add capabilities to the shared Python interpreter.
@@ -670,15 +766,13 @@ The random state is `42`. Configuration lives in `config.py`, including row caps
    user-configured capture capability; do not run scans against public or
    third-party systems.
 
-### Password rotation
+### Dashboard access
 
-Rotate the dashboard password from a visible terminal with
-`./scripts/run_dashboard.sh --reset-password`. Enter a new strong password when
-prompted. Do not share the password in chat, logs, source, or screenshots.
-Unset an overriding `XAI_IDS_DASHBOARD_PASSWORD_HASH` environment variable
-before rotating the `.env` value. Launcher and dashboard startup both reject
-missing, malformed, weak, or known-default password hashes. The login locks a
-session out after five failures for five minutes.
+The dashboard has no built-in authentication. Keep the default local launcher
+bound to localhost unless a trusted network boundary or authenticated reverse
+proxy controls access. Docker's dashboard is reachable through its HTTPS proxy
+without a login; do not publish it to an untrusted network. API authentication
+is unchanged and still uses `XAI_IDS_API_KEY`.
 
 ### Capture permissions
 
@@ -689,26 +783,6 @@ except `NET_RAW` for the dashboard, and mounts model artifacts read-only.
 Neither option is enabled automatically by the launcher.
 
 ### Troubleshooting
-- Rule alerts report **evidence strength**, not probability or model
-  confidence: observed rule count divided by its unchanged threshold, with
-  counts per second and the detection window. Bands are Weak below 2x,
-  Moderate from 2x to below 5x, Strong from 5x through 20x, and Very strong
-  above 20x. Rule-alert severity is Review for Weak/Moderate, High for Strong,
-  and Critical for Very strong evidence only when a second rule from the same
-  sender corroborates it within 60 seconds. A rule alert never recommends
-  automatic blocking.
-- ARP-sweep evidence names the scanned capture-allowlist range and the
-  protected monitor separately. Port-scan evidence names the protected target
-  and a sample of probed ports. Rule alerts include protocol and packet-time
-  evidence, MITRE ATT&CK references (T1018 for remote system discovery and
-  T1046 for network service discovery), and an advisory next step. These are
-  contextual mappings, not proof of intent.
-- Rule alerts from one sender IP (or the same ARP sender MAC) within five
-  minutes share a correlation ID across browser sessions and are grouped into
-  one live reconnaissance incident card; individual events remain separate in
-  alert storage and exports. Repeated near-duplicate events are
-  presented with first/last-seen times and a repeat count. Correlation and
-  presentation do not change rule detection thresholds.
 
 - **Missing or mismatched artifact:** restore the trusted model/scaler/OOD files
   or rebuild them from the official training data; verify checksums before
@@ -736,6 +810,26 @@ Neither option is enabled automatically by the launcher.
 - CICIoT2023 training traffic and real laptop traffic have a substantial
   lab-to-live domain shift. The OOD guard and semantic checks fail closed, but
   they cannot make an out-of-distribution classifier reliable.
+- Rule alerts report **evidence strength**, not probability or model
+  confidence: observed rule count divided by its unchanged threshold, with
+  counts per second and the detection window. Bands are Weak below 2x,
+  Moderate from 2x to below 5x, Strong from 5x through 20x, and Very strong
+  above 20x. Rule-alert severity is Review for Weak/Moderate, High for Strong,
+  and Critical for Very strong evidence only when a second rule from the same
+  sender corroborates it within 60 seconds. A rule alert never recommends
+  automatic blocking.
+- ARP-sweep evidence names the scanned capture-allowlist range and the
+  protected monitor separately. Port-scan evidence names the protected target
+  and a sample of probed ports. Rule alerts include protocol and packet-time
+  evidence, MITRE ATT&CK references (T1018 for remote system discovery and
+  T1046 for network service discovery), and an advisory next step. These are
+  contextual mappings, not proof of intent.
+- Rule alerts from one sender IP (or the same ARP sender MAC) within five
+  minutes share a correlation ID across browser sessions and are grouped into
+  one live reconnaissance incident card; individual events remain separate in
+  alert storage and exports. Repeated near-duplicate events are
+  presented with first/last-seen times and a repeat count. Correlation and
+  presentation do not change rule detection thresholds.
 - Wi-Fi capture visibility depends on the adapter, access point, monitor mode,
   and whether traffic is addressed to the monitor. A normal client interface
   does not see every other station's unicast traffic.
@@ -747,3 +841,16 @@ Neither option is enabled automatically by the launcher.
 - The committed model checksum manifest identifies the expected binary
   artifacts, but those large artifacts are intentionally not tracked. Fresh
   clones need trusted artifact distribution or a local training run.
+For a Tailscale demo between physically separate networks, set
+`CAPTURE_INTERFACE=tailscale0` explicitly. Tailscale uses a point-to-point,
+`/32` `NOARP` interface, so first-up-interface auto-detection can select the
+wrong NIC. The equivalent `MONITOR_IP`, `ATTACKER_IPS`, `DEMO_HOSTS`, and
+`CAPTURE_ALLOWLIST` aliases are supported for a profile; an empty allowlist is
+auto-detected for the selected interface.
+
+ARP is unavailable on `tailscale0` and other `NOARP` interfaces. The dashboard
+logs this limitation at startup and skips ARP-based detections rather than
+silently reporting no evidence. IP-layer demonstrations remain valid:
+port scans, ICMP/TCP/UDP host discovery, flood/DDoS-style traffic, and
+brute-force traffic against a real service port. ARP spoofing and ARP-based
+sweeps are not valid over Tailscale.

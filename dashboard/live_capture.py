@@ -40,8 +40,14 @@ MAX_CAPTURE_QUEUE = 2_048
 MAX_RULE_ALERT_QUEUE = 1_024
 MAX_TRACKED_SCAN_SOURCES = 4_096
 MAX_PACKETS_PER_SOURCE_WINDOW = 4_096
+TCP_RESPONSE_CORRELATION_SECONDS = 60.0
+SYN_FLOOD_HANDSHAKE_CORRELATION_SECONDS = 1.0
+SYN_FLOOD_MIN_INCOMPLETE_RATIO = 0.8
+ARP_REQUEST_CORRELATION_SECONDS = 2.0
+ARP_BINDING_TTL_SECONDS = 3600.0
 DEFAULT_OUTBOUND_FLOW_TTL_SECONDS = 60.0
 DEFAULT_MAX_OUTBOUND_FLOWS = 4_096
+TAILSCALE_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 
 
 class InterfaceCaptureLock:
@@ -90,6 +96,7 @@ class PacketRecord:
     header_length: int
     flags: set[str] = field(default_factory=set)
     payload: bytes = b""
+    icmp_type: Optional[int] = None
 
 
 @dataclass
@@ -306,8 +313,8 @@ def _entropy(payload: bytes) -> float:
 
 def packet_to_record(packet: Any, timestamp: Optional[float] = None) -> Optional[PacketRecord]:
     """Convert an IPv4/IPv6 Scapy packet into the capture-neutral record."""
-    from scapy.layers.inet import IP, TCP, UDP
-    from scapy.layers.inet6 import IPv6
+    from scapy.layers.inet import ICMP, IP, TCP, UDP
+    from scapy.layers.inet6 import ICMPv6EchoRequest, IPv6
 
     ip = packet.getlayer(IP) or packet.getlayer(IPv6)
     if ip is None:
@@ -326,11 +333,20 @@ def packet_to_record(packet: Any, timestamp: Optional[float] = None) -> Optional
         flags = {name for token, name in flag_names.items() if token in str(transport.flags)}
         header_length += int(getattr(transport, "dataofs", 5) or 5) * 4
     raw_payload = bytes(getattr(transport, "payload", b"")) if transport is not None else b""
+    icmp = packet.getlayer(ICMP)
+    icmpv6_echo = packet.getlayer(ICMPv6EchoRequest)
     return PacketRecord(
         timestamp=float(timestamp if timestamp is not None else getattr(packet, "time", time.time())),
         length=len(packet), payload_length=len(raw_payload), src=str(ip.src), dst=str(ip.dst),
         src_port=src_port, dst_port=dst_port, protocol=protocol,
         header_length=header_length, flags=flags, payload=raw_payload,
+        icmp_type=(
+            int(getattr(icmp, "type"))
+            if icmp is not None and getattr(icmp, "type", None) is not None
+            else 128
+            if icmpv6_echo is not None
+            else None
+        ),
     )
 
 
@@ -517,30 +533,117 @@ class ScanHeuristic:
         distinct_hosts: int = 5,
         distinct_ports: int = 10,
         window_seconds: float = 2.0,
+        brute_force_threshold: int = 5,
+        brute_force_window_seconds: float = 10.0,
+        flood_threshold: int = 100,
+        flood_window_seconds: float = 2.0,
+        flood_source_threshold: int = 3,
+        slowloris_threshold: int = 10,
+        slowloris_window_seconds: float = 30.0,
+        slowloris_min_open_seconds: float = 5.0,
+        arp_spoof_threshold: int = 3,
+        arp_spoof_window_seconds: float = 10.0,
+        vulnerability_scan_threshold: int = 30,
+        vulnerability_scan_window_seconds: float = 30.0,
+        os_scan_threshold: int = 5,
         max_sources: int = MAX_TRACKED_SCAN_SOURCES,
         allowed_networks: tuple = (),
         protected_hosts: Optional[tuple] = None,
+        excluded_ips: tuple[str, ...] = (),
+        local_addresses: tuple[str, ...] = (),
     ):
-        if distinct_hosts < 1 or distinct_ports < 1 or max_sources < 1:
+        if (
+            distinct_hosts < 1
+            or distinct_ports < 1
+            or brute_force_threshold < 1
+            or flood_threshold < 1
+            or flood_source_threshold < 1
+            or slowloris_threshold < 1
+            or arp_spoof_threshold < 1
+            or vulnerability_scan_threshold < 1
+            or os_scan_threshold < 1
+            or max_sources < 1
+        ):
             raise ValueError("scan thresholds must be at least 1")
-        if window_seconds <= 0:
+        if (
+            window_seconds <= 0
+            or brute_force_window_seconds <= 0
+            or flood_window_seconds <= 0
+            or slowloris_window_seconds <= 0
+            or slowloris_min_open_seconds <= 0
+            or arp_spoof_window_seconds <= 0
+            or vulnerability_scan_window_seconds <= 0
+        ):
             raise ValueError("window_seconds must be greater than 0")
         self.distinct_hosts = distinct_hosts
         self.distinct_ports = distinct_ports
         self.window_seconds = window_seconds
+        self.brute_force_threshold = brute_force_threshold
+        self.brute_force_window_seconds = brute_force_window_seconds
+        self.flood_threshold = flood_threshold
+        self.flood_window_seconds = flood_window_seconds
+        self.flood_source_threshold = flood_source_threshold
+        self.slowloris_threshold = slowloris_threshold
+        self.slowloris_window_seconds = slowloris_window_seconds
+        self.slowloris_min_open_seconds = slowloris_min_open_seconds
+        self.arp_spoof_threshold = arp_spoof_threshold
+        self.arp_spoof_window_seconds = arp_spoof_window_seconds
+        self.vulnerability_scan_threshold = vulnerability_scan_threshold
+        self.vulnerability_scan_window_seconds = vulnerability_scan_window_seconds
+        self.os_scan_threshold = os_scan_threshold
         self.max_sources = max_sources
         self.allowed_networks = allowed_networks
         self.protected_hosts = protected_hosts
+        self.excluded_ips = frozenset(str(value) for value in excluded_ips)
+        self.local_addresses = frozenset(str(value) for value in local_addresses)
         self._packets: OrderedDict[str, deque[PacketRecord]] = OrderedDict()
         self._last_alert: OrderedDict[str, float] = OrderedDict()
+        self._active_alerts: OrderedDict[tuple[str, str, str], dict] = OrderedDict()
         self._arp_targets: OrderedDict[
             tuple[str, str], deque[tuple[float, str]]
         ] = OrderedDict()
         self._last_arp_alert: OrderedDict[tuple[str, str], float] = OrderedDict()
+        self._active_arp_alerts: OrderedDict[tuple[str, str], dict] = OrderedDict()
+        self._arp_bindings: OrderedDict[str, tuple[str, float]] = OrderedDict()
+        self._arp_observed_bindings: OrderedDict[str, tuple[str, float]] = OrderedDict()
+        self._arp_requests: OrderedDict[
+            tuple[str, str], deque[float]
+        ] = OrderedDict()
+        self._arp_spoof_events: OrderedDict[
+            tuple[str, str], deque[dict[str, Any]]
+        ] = OrderedDict()
+        self._active_arp_spoof_alerts: OrderedDict[
+            tuple[str, str], dict
+        ] = OrderedDict()
+        self._last_arp_spoof_alert: OrderedDict[
+            tuple[str, str], float
+        ] = OrderedDict()
+        self._brute_force_attempts: OrderedDict[
+            tuple[str, str, int], deque[float]
+        ] = OrderedDict()
+        self._last_brute_force_alert: OrderedDict[
+            tuple[str, str, int], float
+        ] = OrderedDict()
+        self._active_brute_force_alerts: OrderedDict[
+            tuple[str, str, int], dict
+        ] = OrderedDict()
+        self._flood_packets: OrderedDict[
+            tuple[str, int, str], deque[PacketRecord]
+        ] = OrderedDict()
+        self._active_flood_alerts: OrderedDict[tuple[str, int, str], dict] = OrderedDict()
+        self._recent_tcp_syns: OrderedDict[
+            tuple[str, str, int, int], deque[float]
+        ] = OrderedDict()
+        self._tcp_handshakes: OrderedDict[
+            tuple[str, str, int, int], dict[str, Any]
+        ] = OrderedDict()
+        self._pending_alerts: deque[dict] = deque()
         self._lock = threading.Lock()
 
     def process(self, packet: PacketRecord) -> Optional[dict]:
         """Observe one already-filtered packet and return a rule alert if due."""
+        if packet.src in self.excluded_ips or packet.dst in self.excluded_ips:
+            return None
         with self._lock:
             cutoff = packet.timestamp - self.window_seconds
             self._prune_locked(cutoff)
@@ -552,6 +655,13 @@ class ScanHeuristic:
             else:
                 self._packets.move_to_end(packet.src)
             packets.append(packet)
+            # Flood signatures take priority over brute force: a SYN flood must
+            # not be presented as DictionaryBruteForce when both thresholds match.
+            flood_alert = self._process_flood_locked(packet)
+            brute_force_alert = (
+                None if flood_alert is not None
+                else self._process_brute_force_locked(packet)
+            )
 
             hosts = {
                 item.dst for item in packets
@@ -573,6 +683,19 @@ class ScanHeuristic:
             count = len(hosts)
             threshold = self.distinct_hosts
             ports_sample: list[int] = []
+            ping_packets = [
+                item for item in packets
+                if (
+                    (item.protocol == 1 and item.icmp_type == 8)
+                    or (item.protocol == 58 and item.icmp_type == 128)
+                    or (
+                        item.protocol in (1, 58)
+                        and "echo-request" in item.flags
+                    )
+                )
+                and self._is_local_destination(item.dst)
+            ]
+            ping_hosts = {item.dst for item in ping_packets}
             if count >= self.distinct_hosts:
                 relevant_packets = [
                     item for item in packets
@@ -580,14 +703,43 @@ class ScanHeuristic:
                 ]
             else:
                 relevant_packets = []
-            if count >= self.distinct_hosts:
+            if len(ping_hosts) >= self.distinct_hosts:
+                alert_type = "Recon-PingSweep (rule-based)"
+                destination = "multiple hosts"
+                threshold = self.distinct_hosts
+                relevant_packets = [
+                    item for item in ping_packets if item.dst in ping_hosts
+                ]
+                count = len(ping_hosts)
+            elif count >= self.distinct_hosts:
                 alert_type = "Possible host discovery (rule-based)"
             else:
                 scanned_host, host_ports = max(
                     ports_by_host.items(), key=lambda entry: len(entry[1]), default=(None, set())
                 )
-                if len(host_ports) >= self.distinct_ports:
-                    alert_type = "Possible port scan (rule-based)"
+                target_packet_count = sum(
+                    1
+                    for item in packets
+                    if item.dst == scanned_host and item.dst_port in host_ports
+                )
+                if (
+                    len(host_ports) >= self.distinct_ports
+                    or (
+                        3 <= len(host_ports) <= self.os_scan_threshold
+                        and len({
+                            tuple(sorted(item.flags))
+                            for item in packets
+                            if item.dst == scanned_host and item.dst_port in host_ports
+                        }) >= 3
+                    )
+                    or (
+                        target_packet_count >= self.vulnerability_scan_threshold
+                        and len(host_ports) >= 3
+                    )
+                ):
+                    alert_type = self._scan_refinement_type(
+                        packets, scanned_host, host_ports
+                    )
                     destination = scanned_host
                     count = len(host_ports)
                     threshold = self.distinct_ports
@@ -600,31 +752,54 @@ class ScanHeuristic:
                     ports_sample = list(dict.fromkeys(
                         item.dst_port for item in relevant_packets
                     ))[:10]
+                    if alert_type.startswith("VulnerabilityScan"):
+                        count = len(relevant_packets)
+                        threshold = self.vulnerability_scan_threshold
+                    elif alert_type.startswith("Recon-OSScan"):
+                        threshold = self.os_scan_threshold
 
-            last_alert = self._last_alert.get(packet.src)
-            if alert_type is None or (
-                last_alert is not None
-                and packet.timestamp - last_alert < self.window_seconds
+            if alert_type is None:
+                return flood_alert or brute_force_alert
+            alert_key = (packet.src, alert_type, destination)
+            active_alert = self._active_alerts.get(alert_key)
+            if (
+                active_alert is not None
+                and packet.timestamp - float(active_alert["_window_start"]) >= self.window_seconds
             ):
-                return None
-
-            self._last_alert[packet.src] = packet.timestamp
-            self._last_alert.move_to_end(packet.src)
+                self._active_alerts.pop(alert_key, None)
+                active_alert = None
+            if active_alert is None:
+                last_alert = self._last_alert.get(packet.src)
+                if (
+                    last_alert is not None
+                    and packet.timestamp - last_alert < self.window_seconds
+                ):
+                    return None
+                self._last_alert[packet.src] = packet.timestamp
+                self._last_alert.move_to_end(packet.src)
             protocols = sorted({
                 self.PROTOCOL_NAMES.get(item.protocol, f"IP protocol {item.protocol}")
                 for item in relevant_packets
             })
             protocol_mix = ", ".join(protocols)
             target_ips = (
-                sorted(hosts)[:20]
+                sorted(ping_hosts)[:20]
+                if alert_type.startswith("Recon-PingSweep")
+                else sorted(hosts)[:20]
                 if alert_type.startswith("Possible host discovery")
                 else [destination]
             )
             targets_truncated = (
-                alert_type.startswith("Possible host discovery")
-                and len(hosts) > len(target_ips)
+                (
+                    alert_type.startswith("Recon-PingSweep")
+                    and len(ping_hosts) > len(target_ips)
+                )
+                or (
+                    alert_type.startswith("Possible host discovery")
+                    and len(hosts) > len(target_ips)
+                )
             )
-            if alert_type.startswith("Possible host discovery"):
+            if alert_type.startswith(("Possible host discovery", "Recon-PingSweep")):
                 explanation = (
                     f"Source {packet.src} contacted {count} distinct destination IPs "
                     f"within {self.window_seconds:g} s. Protocol mix: {protocol_mix}. "
@@ -650,7 +825,14 @@ class ScanHeuristic:
                 explanation += f" target: {protected_target}."
             first_seen = min(item.timestamp for item in relevant_packets)
             last_seen = max(item.timestamp for item in relevant_packets)
-            return {
+            alert = {
+                "alert_id": active_alert.get("alert_id") if active_alert else uuid.uuid4().hex,
+                "alert_update": active_alert is not None,
+                "_window_start": (
+                    active_alert["_window_start"]
+                    if active_alert is not None
+                    else packet.timestamp
+                ),
                 "timestamp": packet.timestamp,
                 "first_seen": first_seen,
                 "last_seen": last_seen,
@@ -680,14 +862,466 @@ class ScanHeuristic:
                 ),
                 "explanation": explanation,
             }
+            self._active_alerts[alert_key] = alert
+            self._active_alerts.move_to_end(alert_key)
+            if flood_alert is not None:
+                self._pending_alerts.append(flood_alert)
+            elif brute_force_alert is not None:
+                self._pending_alerts.append(brute_force_alert)
+            return alert
+
+    def observe_tcp_context(self, packet: PacketRecord) -> Optional[dict]:
+        """Track reply-side TCP context and evaluate only SlowLoris evidence."""
+        if packet.protocol != 6:
+            return
+        with self._lock:
+            self._track_tcp_response_context_locked(packet)
+            return self._process_slowloris_locked(packet)
+
+    def _scan_refinement_type(
+        self,
+        packets: deque[PacketRecord],
+        destination: str,
+        ports: set[int],
+    ) -> str:
+        """Use only observable packet shape; ambiguous scans stay port scans."""
+        target_packets = [
+            item for item in packets
+            if item.dst == destination and item.dst_port in ports
+        ]
+        flag_shapes = {tuple(sorted(item.flags)) for item in target_packets}
+        if len(ports) <= self.os_scan_threshold and len(flag_shapes) >= 3:
+            return "Recon-OSScan (rule-based)"
+        if (
+            len(target_packets) >= self.vulnerability_scan_threshold
+            and len(ports) >= 3
+        ):
+            return "VulnerabilityScan (rule-based)"
+        return "Possible port scan (rule-based)"
+
+    def _flood_category(self, packet: PacketRecord) -> Optional[tuple[str, int, str]]:
+        if not self._is_local_destination(packet.dst):
+            return None
+        if packet.protocol == 6:
+            if "syn" in packet.flags and "ack" not in packet.flags:
+                return packet.dst, packet.dst_port, "syn"
+            if "syn" in packet.flags:
+                # SYN-ACK replies are not SYN-flood attempts, but must also
+                # stay out of the generic TCP bucket to prevent double alerts.
+                return None
+            if {"ack", "psh"}.issubset(packet.flags):
+                return packet.dst, packet.dst_port, "pshack"
+            if packet.dst_port in (80, 443):
+                return packet.dst, packet.dst_port, "http"
+            if packet.flags == {"ack"}:
+                return packet.dst, packet.dst_port, "ack"
+            if "rst" in packet.flags or "fin" in packet.flags:
+                return packet.dst, packet.dst_port, "rstfin"
+            return packet.dst, 0, "tcp"
+        if packet.protocol == 17:
+            return packet.dst, packet.dst_port, "udp"
+        if packet.protocol in (1, 58):
+            return packet.dst, 0, "icmp"
+        return None
+
+    def _process_flood_locked(self, packet: PacketRecord) -> Optional[dict]:
+        self._track_tcp_response_context_locked(packet)
+        slowloris_alert = self._process_slowloris_locked(packet)
+        category = self._flood_category(packet)
+        if category is None:
+            return slowloris_alert
+        destination, destination_port, kind = category
+        if kind == "rstfin" and self._has_recent_reverse_syn_locked(packet):
+            return slowloris_alert
+        if kind == "pshack" and self._is_established_tcp_flow_locked(packet):
+            return slowloris_alert
+        window_seconds = (
+            self.slowloris_window_seconds
+            if kind == "syn"
+            else self.flood_window_seconds
+        )
+        key = (destination, destination_port, kind)
+        entries = self._flood_packets.get(key)
+        if entries is None:
+            entries = deque()
+            self._flood_packets[key] = entries
+        cutoff = packet.timestamp - window_seconds
+        while entries and entries[0].timestamp < cutoff:
+            entries.popleft()
+        entries.append(packet)
+        sources = {item.src for item in entries}
+        if kind == "syn":
+            incomplete = self._incomplete_syn_packets_locked(
+                entries, packet.timestamp
+            )
+            matured = [
+                item for item in entries
+                if packet.timestamp - item.timestamp
+                >= SYN_FLOOD_HANDSHAKE_CORRELATION_SECONDS
+            ]
+            if (
+                len(incomplete) < self.flood_threshold
+                or not matured
+                or len(incomplete) / len(matured)
+                < SYN_FLOOD_MIN_INCOMPLETE_RATIO
+            ):
+                return slowloris_alert
+            incomplete_sources = {item.src for item in incomplete}
+            family = (
+                "DDoS"
+                if len(incomplete_sources) >= self.flood_source_threshold
+                else "DoS"
+            )
+            label = (
+                "DDoS-SynonymousIP_Flood"
+                if family == "DDoS"
+                else "DoS-SYN_Flood"
+            )
+            flood_alert = self._flood_alert_locked(
+                key, deque(incomplete), packet, label, window_seconds
+            )
+            return self._return_flood_alert_locked(flood_alert, slowloris_alert)
+        if len(entries) < self.flood_threshold:
+            return slowloris_alert
+        family = "DDoS" if len(sources) >= self.flood_source_threshold else "DoS"
+        labels = {
+            "udp": f"{family}-UDP_Flood",
+            "tcp": f"{family}-TCP_Flood",
+            "http": f"{family}-HTTP_Flood",
+            "icmp": "DDoS-ICMP_Flood" if family == "DDoS" else "DoS-ICMP_Flood",
+            "ack": "DDoS-ACK_Fragmentation" if family == "DDoS" else "DoS-ACK_Fragmentation",
+            "pshack": "DDoS-PSHACK_FLOOD" if family == "DDoS" else "DoS-PSHACK_FLOOD",
+            "rstfin": "DDoS-RSTFINFLOOD" if family == "DDoS" else "DoS-RSTFINFLOOD",
+        }
+        flood_alert = self._flood_alert_locked(
+            key, entries, packet, labels[kind], window_seconds
+        )
+        return self._return_flood_alert_locked(flood_alert, slowloris_alert)
+
+    def _return_flood_alert_locked(
+        self,
+        primary: Optional[dict],
+        additional: Optional[dict],
+    ) -> Optional[dict]:
+        if primary is not None and additional is not None:
+            self._pending_alerts.append(additional)
+            return primary
+        return primary or additional
+
+    def _incomplete_syn_packets_locked(
+        self, entries: deque[PacketRecord], now: float
+    ) -> list[PacketRecord]:
+        incomplete = []
+        for syn_packet in entries:
+            if now - syn_packet.timestamp < SYN_FLOOD_HANDSHAKE_CORRELATION_SECONDS:
+                continue
+            flow_key = (
+                syn_packet.src,
+                syn_packet.dst,
+                syn_packet.src_port,
+                syn_packet.dst_port,
+            )
+            handshake = self._tcp_handshakes.get(flow_key)
+            if handshake is None:
+                continue
+            if handshake.get("established") is not None or handshake.get("closed") is not None:
+                continue
+            incomplete.append(syn_packet)
+        return incomplete
+
+    def _process_slowloris_locked(self, packet: PacketRecord) -> Optional[dict]:
+        if packet.protocol != 6:
+            return None
+        key = (packet.src, packet.dst, packet.src_port, packet.dst_port)
+        reverse_key = (packet.dst, packet.src, packet.dst_port, packet.src_port)
+        connection = self._tcp_handshakes.get(key) or self._tcp_handshakes.get(
+            reverse_key
+        )
+        if connection is None:
+            return None
+        eligible = [
+            state
+            for state in self._tcp_handshakes.values()
+            if state.get("destination") == connection["destination"]
+            and state.get("destination_port") == connection["destination_port"]
+            and state.get("established") is not None
+            and state.get("closed") is None
+            and state.get("http_request_started", False)
+            and not state.get("request_complete", False)
+            and packet.timestamp - float(state["established"])
+            >= self.slowloris_min_open_seconds
+        ]
+        if len(eligible) < self.slowloris_threshold:
+            return None
+        eligible_packets = deque(
+            sorted((state["syn_packet"] for state in eligible), key=lambda item: item.timestamp)
+        )
+        sources = {state["source"] for state in eligible}
+        family = "DDoS" if len(sources) >= self.flood_source_threshold else "DoS"
+        key = (
+            connection["destination"],
+            connection["destination_port"],
+            "slowloris",
+        )
+        return self._flood_alert_locked(
+            key,
+            eligible_packets,
+            packet,
+            f"{family}-SlowLoris",
+            self.slowloris_window_seconds,
+        )
+
+    def _track_tcp_response_context_locked(self, packet: PacketRecord) -> None:
+        if packet.protocol != 6 or packet.src_port <= 0 or packet.dst_port <= 0:
+            return
+        key = (packet.src, packet.dst, packet.src_port, packet.dst_port)
+        reverse_key = (packet.dst, packet.src, packet.dst_port, packet.src_port)
+        cutoff = packet.timestamp - TCP_RESPONSE_CORRELATION_SECONDS
+
+        if "syn" in packet.flags and "ack" not in packet.flags:
+            events = self._recent_tcp_syns.setdefault(
+                key, deque(maxlen=MAX_PACKETS_PER_SOURCE_WINDOW)
+            )
+            events.append(packet.timestamp)
+            self._recent_tcp_syns.move_to_end(key)
+            self._tcp_handshakes[key] = {
+                "syn": packet.timestamp,
+                "syn_packet": packet,
+                "source": packet.src,
+                "destination": packet.dst,
+                "destination_port": packet.dst_port,
+                "request_buffer": b"",
+                "http_request_started": False,
+                "request_complete": False,
+            }
+            self._tcp_handshakes.move_to_end(key)
+            while len(self._recent_tcp_syns) > self.max_sources:
+                self._recent_tcp_syns.popitem(last=False)
+            while len(self._tcp_handshakes) > self.max_sources:
+                self._tcp_handshakes.popitem(last=False)
+        elif "syn" in packet.flags and "ack" in packet.flags:
+            handshake = self._tcp_handshakes.get(reverse_key)
+            if handshake is not None and handshake["syn"] >= cutoff:
+                handshake["syn_ack"] = packet.timestamp
+        elif "ack" in packet.flags:
+            handshake = self._tcp_handshakes.get(key)
+            if (
+                handshake is not None
+                and "syn_ack" in handshake
+                and handshake["syn_ack"] >= cutoff
+                and packet.timestamp >= handshake["syn_ack"]
+            ):
+                handshake.setdefault("established", packet.timestamp)
+        if "rst" in packet.flags or "fin" in packet.flags:
+            handshake = self._tcp_handshakes.get(key) or self._tcp_handshakes.get(
+                reverse_key
+            )
+            if handshake is not None:
+                handshake["closed"] = packet.timestamp
+        elif packet.payload:
+            handshake = self._tcp_handshakes.get(key) or self._tcp_handshakes.get(
+                reverse_key
+            )
+            if (
+                handshake is not None
+                and packet.src == handshake.get("source")
+                and not handshake.get("request_complete")
+            ):
+                buffered = bytes(handshake.get("request_buffer", b""))
+                buffered = (buffered + packet.payload)[-8192:]
+                handshake["request_buffer"] = buffered
+                methods = (
+                    b"GET ", b"POST ", b"HEAD ", b"PUT ", b"DELETE ",
+                    b"OPTIONS ", b"PATCH ", b"CONNECT ",
+                )
+                if buffered.startswith(methods) and b"\r\n\r\n" in buffered:
+                    handshake["request_complete"] = True
+                if buffered.startswith(methods):
+                    handshake["http_request_started"] = True
+
+        for flow_key, timestamps in list(self._recent_tcp_syns.items()):
+            while timestamps and timestamps[0] < cutoff:
+                timestamps.popleft()
+            if not timestamps:
+                self._recent_tcp_syns.pop(flow_key, None)
+        handshake_cutoff = packet.timestamp - max(
+            TCP_RESPONSE_CORRELATION_SECONDS,
+            self.slowloris_window_seconds + self.slowloris_min_open_seconds,
+        )
+        for flow_key, handshake in list(self._tcp_handshakes.items()):
+            active_slowloris_candidate = (
+                handshake.get("established") is not None
+                and handshake.get("closed") is None
+                and handshake.get("http_request_started", False)
+                and not handshake.get("request_complete", False)
+            )
+            if (
+                handshake.get("syn", 0.0) < handshake_cutoff
+                and not active_slowloris_candidate
+            ):
+                self._tcp_handshakes.pop(flow_key, None)
+
+    def _has_recent_reverse_syn_locked(self, packet: PacketRecord) -> bool:
+        # A reversed TCP 4-tuple identifies the same connection in the opposite
+        # direction; 60 seconds matches the live-flow timeout default.
+        reverse_key = (packet.dst, packet.src, packet.dst_port, packet.src_port)
+        timestamps = self._recent_tcp_syns.get(reverse_key)
+        if not timestamps:
+            return False
+        cutoff = packet.timestamp - TCP_RESPONSE_CORRELATION_SECONDS
+        return any(cutoff <= timestamp <= packet.timestamp for timestamp in timestamps)
+
+    def _is_established_tcp_flow_locked(self, packet: PacketRecord) -> bool:
+        key = (packet.src, packet.dst, packet.src_port, packet.dst_port)
+        reverse_key = (packet.dst, packet.src, packet.dst_port, packet.src_port)
+        handshake = self._tcp_handshakes.get(key) or self._tcp_handshakes.get(reverse_key)
+        if handshake is None:
+            return False
+        established_at = handshake.get("established")
+        return (
+            established_at is not None
+            and packet.timestamp - established_at <= TCP_RESPONSE_CORRELATION_SECONDS
+        )
+
+    def _flood_alert_locked(
+        self,
+        key: tuple[str, int, str],
+        entries: deque[PacketRecord],
+        packet: PacketRecord,
+        label: str,
+        window_seconds: float,
+    ) -> dict:
+        active = self._active_flood_alerts.get(key)
+        if active is not None and packet.timestamp - float(active["_window_start"]) >= window_seconds:
+            active = None
+            self._active_flood_alerts.pop(key, None)
+        sources = {item.src for item in entries}
+        count = len(entries)
+        destination, destination_port, _ = key
+        alert = {
+            "alert_id": active.get("alert_id") if active else uuid.uuid4().hex,
+            "alert_update": active is not None,
+            "_window_start": active["_window_start"] if active else entries[0].timestamp,
+            "timestamp": packet.timestamp,
+            "first_seen": entries[0].timestamp,
+            "last_seen": packet.timestamp,
+            "source_ip": packet.src if len(sources) < self.flood_source_threshold else "multiple sources",
+            "source_ips": sorted(sources),
+            "dest_ip": destination,
+            "destination_port": destination_port or None,
+            "dest_port": destination_port or None,
+            "alert_type": f"{label} (rule-based)",
+            "distinct_count": count,
+            "observed_count": count,
+            "threshold": (
+                self.slowloris_threshold
+                if label.endswith("SlowLoris")
+                else self.flood_threshold
+            ),
+            "target_ips": [destination],
+            "targets_truncated": False,
+            "protected_target_ip": (
+                destination if self._is_protected_destination(destination) else None
+            ),
+            "window_seconds": window_seconds,
+            "rate_per_second": count / window_seconds,
+            "protocol_mix": self.PROTOCOL_NAMES.get(packet.protocol, "TCP"),
+            "port_sample": [destination_port] if destination_port else [],
+            "scanned_range": None,
+            "explanation": (
+                f"{label} signature: {count} packets from {len(sources)} source IPs "
+                f"to {destination}:{destination_port or '*'} within "
+                f"{window_seconds:g} s. No block recommendation."
+            ),
+        }
+        self._active_flood_alerts[key] = alert
+        self._active_flood_alerts.move_to_end(key)
+        return alert
+
+    def _process_brute_force_locked(self, packet: PacketRecord) -> Optional[dict]:
+        """Count new TCP SYN attempts to one destination port."""
+        if (
+            packet.protocol != 6
+            or packet.src in self.local_addresses
+            or packet.dst_port <= 0
+            or "syn" not in packet.flags
+            or "ack" in packet.flags
+            or not self._is_local_destination(packet.dst)
+        ):
+            return None
+        key = (packet.src, packet.dst, packet.dst_port)
+        attempts = self._brute_force_attempts.get(key)
+        if attempts is None:
+            attempts = deque()
+            self._brute_force_attempts[key] = attempts
+        self._brute_force_attempts.move_to_end(key)
+        cutoff = packet.timestamp - self.brute_force_window_seconds
+        while attempts and attempts[0] < cutoff:
+            attempts.popleft()
+        attempts.append(packet.timestamp)
+        count = len(attempts)
+        if count < self.brute_force_threshold:
+            return None
+        active = self._active_brute_force_alerts.get(key)
+        if (
+            active is not None
+            and packet.timestamp - float(active["_window_start"])
+            >= self.brute_force_window_seconds
+        ):
+            self._active_brute_force_alerts.pop(key, None)
+            active = None
+        if active is None:
+            last = self._last_brute_force_alert.get(key)
+            if last is not None and packet.timestamp - last < self.brute_force_window_seconds:
+                return None
+            self._last_brute_force_alert[key] = packet.timestamp
+        first_seen = attempts[0]
+        alert = {
+            "alert_id": active.get("alert_id") if active else uuid.uuid4().hex,
+            "alert_update": active is not None,
+            "_window_start": active["_window_start"] if active else first_seen,
+            "timestamp": packet.timestamp,
+            "first_seen": first_seen,
+            "last_seen": packet.timestamp,
+            "source_ip": packet.src,
+            "dest_ip": packet.dst,
+            "destination_port": packet.dst_port,
+            "dest_port": packet.dst_port,
+            "alert_type": "Repeated connection attempts (rule-based)",
+            "distinct_count": count,
+            "observed_count": count,
+            "threshold": self.brute_force_threshold,
+            "target_ips": [packet.dst],
+            "targets_truncated": False,
+            "protected_target_ip": (
+                packet.dst if self._is_protected_destination(packet.dst) else None
+            ),
+            "window_seconds": self.brute_force_window_seconds,
+            "rate_per_second": count / self.brute_force_window_seconds,
+            "protocol_mix": "TCP",
+            "port_sample": [packet.dst_port],
+            "scanned_range": None,
+            "explanation": (
+                f"Source {packet.src} made {count} TCP connection attempts to "
+                f"{packet.dst}:{packet.dst_port} within "
+                f"{self.brute_force_window_seconds:g} s. No block recommendation."
+            ),
+        }
+        self._active_brute_force_alerts[key] = alert
+        self._active_brute_force_alerts.move_to_end(key)
+        return alert
 
     def _is_local_destination(self, destination: str) -> bool:
         try:
             address = ipaddress.ip_address(destination)
         except ValueError:
             return False
+        is_tailscale_address = (
+            address.version == TAILSCALE_NETWORK.version
+            and address in TAILSCALE_NETWORK
+        )
         if (
-            not address.is_private
+            (not address.is_private and not is_tailscale_address)
             or address.is_multicast
             or address.is_link_local
             or address.is_loopback
@@ -731,10 +1365,25 @@ class ScanHeuristic:
         protected_target_ip: Optional[str] = None,
     ) -> Optional[dict]:
         """Detect an ARP who-has sweep from a sender over a sliding window."""
+        if sender_ip in self.excluded_ips or target_ip in self.excluded_ips:
+            return None
         with self._lock:
             cutoff = timestamp - self.window_seconds
             self._prune_locked(cutoff)
+            self._observe_arp_binding_locked(sender_ip, sender_mac, timestamp)
             key = (sender_ip, sender_mac)
+            request_key = (sender_ip, target_ip)
+            requests = self._arp_requests.get(request_key)
+            if requests is None:
+                if len(self._arp_requests) >= self.max_sources:
+                    self._arp_requests.popitem(last=False)
+                requests = deque(maxlen=MAX_PACKETS_PER_SOURCE_WINDOW)
+                self._arp_requests[request_key] = requests
+            else:
+                self._arp_requests.move_to_end(request_key)
+            requests.append(timestamp)
+            while requests and requests[0] < timestamp - ARP_REQUEST_CORRELATION_SECONDS:
+                requests.popleft()
             targets = self._arp_targets.get(key)
             if targets is None:
                 self._ensure_capacity_locked(self._arp_targets, self._last_arp_alert)
@@ -748,11 +1397,19 @@ class ScanHeuristic:
             distinct_targets = {target for _, target in targets}
             if len(distinct_targets) < self.distinct_hosts:
                 return None
-            last_alert = self._last_arp_alert.get(key)
-            if last_alert is not None and timestamp - last_alert < self.window_seconds:
-                return None
-            self._last_arp_alert[key] = timestamp
-            self._last_arp_alert.move_to_end(key)
+            active_alert = self._active_arp_alerts.get(key)
+            if (
+                active_alert is not None
+                and timestamp - float(active_alert["_window_start"]) >= self.window_seconds
+            ):
+                self._active_arp_alerts.pop(key, None)
+                active_alert = None
+            if active_alert is None:
+                last_alert = self._last_arp_alert.get(key)
+                if last_alert is not None and timestamp - last_alert < self.window_seconds:
+                    return None
+                self._last_arp_alert[key] = timestamp
+                self._last_arp_alert.move_to_end(key)
             explanation = (
                 f"Sender {sender_ip} ({sender_mac}) queried {len(distinct_targets)} distinct target IPs "
                 f"with ARP who-has requests within {self.window_seconds:g} s. "
@@ -779,7 +1436,14 @@ class ScanHeuristic:
             )
             first_seen = min(event_time for event_time, _ in targets)
             last_seen = max(event_time for event_time, _ in targets)
-            return {
+            alert = {
+                "alert_id": active_alert.get("alert_id") if active_alert else uuid.uuid4().hex,
+                "alert_update": active_alert is not None,
+                "_window_start": (
+                    active_alert["_window_start"]
+                    if active_alert is not None
+                    else timestamp
+                ),
                 "timestamp": timestamp,
                 "first_seen": first_seen,
                 "last_seen": last_seen,
@@ -800,6 +1464,188 @@ class ScanHeuristic:
                 "scanned_range": scanned_range,
                 "explanation": explanation,
             }
+            self._active_arp_alerts[key] = alert
+            self._active_arp_alerts.move_to_end(key)
+            return alert
+
+    def process_arp_reply(
+        self,
+        claimed_ip: str,
+        claimed_mac: str,
+        recipient_ip: str,
+        timestamp: float,
+    ) -> Optional[dict]:
+        """Detect repeated ARP replies that conflict with an observed binding."""
+        if recipient_ip in self.excluded_ips:
+            return None
+        claimed_mac = claimed_mac.lower()
+        with self._lock:
+            self._prune_arp_spoof_state_locked(timestamp)
+            previous = self._arp_bindings.get(claimed_ip)
+            if (
+                previous is not None
+                and timestamp - previous[1] > ARP_BINDING_TTL_SECONDS
+            ):
+                self._arp_bindings.pop(claimed_ip, None)
+                previous = None
+            self._observe_arp_binding_locked(claimed_ip, claimed_mac, timestamp)
+            is_conflict = previous is not None and previous[0] != claimed_mac
+            request_key = (recipient_ip, claimed_ip)
+            requests = self._arp_requests.get(request_key)
+            request_cutoff = timestamp - ARP_REQUEST_CORRELATION_SECONDS
+            while requests and requests[0] < request_cutoff:
+                requests.popleft()
+            unsolicited = not bool(
+                requests and any(request <= timestamp for request in requests)
+            )
+            if not is_conflict:
+                self._set_arp_binding_locked(claimed_ip, claimed_mac, timestamp)
+                return None
+
+            key = (claimed_ip, recipient_ip)
+            events = self._arp_spoof_events.get(key)
+            if events is None:
+                if len(self._arp_spoof_events) >= self.max_sources:
+                    expired_key, _ = self._arp_spoof_events.popitem(last=False)
+                    self._active_arp_spoof_alerts.pop(expired_key, None)
+                    self._last_arp_spoof_alert.pop(expired_key, None)
+                events = deque(maxlen=MAX_PACKETS_PER_SOURCE_WINDOW)
+                self._arp_spoof_events[key] = events
+            else:
+                self._arp_spoof_events.move_to_end(key)
+            events.append({
+                "timestamp": timestamp,
+                "claimed_mac": claimed_mac,
+                "conflicting": is_conflict,
+                "unsolicited": unsolicited,
+            })
+            cutoff = timestamp - self.arp_spoof_window_seconds
+            while events and events[0]["timestamp"] < cutoff:
+                events.popleft()
+            if len(events) < self.arp_spoof_threshold:
+                return None
+
+            active = self._active_arp_spoof_alerts.get(key)
+            if (
+                active is not None
+                and timestamp - float(active["_window_start"])
+                >= self.arp_spoof_window_seconds
+            ):
+                self._active_arp_spoof_alerts.pop(key, None)
+                active = None
+            if active is None:
+                last_alert = self._last_arp_spoof_alert.get(key)
+                if (
+                    last_alert is not None
+                    and timestamp - last_alert < self.arp_spoof_window_seconds
+                ):
+                    return None
+                self._last_arp_spoof_alert[key] = timestamp
+                self._last_arp_spoof_alert.move_to_end(key)
+            target_ips = [recipient_ip]
+            suspicious_count = len(events)
+            conflicting_count = sum(bool(event["conflicting"]) for event in events)
+            unsolicited_count = sum(bool(event["unsolicited"]) for event in events)
+            corroborated_count = sum(
+                bool(event["conflicting"] and event["unsolicited"])
+                for event in events
+            )
+            explanation = (
+                f"ARP replies repeatedly claimed {claimed_ip} is-at {claimed_mac} "
+                f"for recipient {recipient_ip}; {conflicting_count} replies conflicted "
+                f"with the observed IP-to-MAC binding and {unsolicited_count} were "
+                f"unsolicited in "
+                f"{self.arp_spoof_window_seconds:g} s, including "
+                f"{corroborated_count} replies with both signals. "
+                "No automatic blocking."
+            )
+            alert = {
+                "alert_id": active.get("alert_id") if active else uuid.uuid4().hex,
+                "alert_update": active is not None,
+                "_window_start": active["_window_start"] if active else events[0]["timestamp"],
+                "timestamp": timestamp,
+                "first_seen": events[0]["timestamp"],
+                "last_seen": timestamp,
+                "source_ip": claimed_ip,
+                "source_mac": claimed_mac,
+                "dest_ip": recipient_ip,
+                "alert_type": "MITM-ArpSpoofing (rule-based)",
+                "observed_count": suspicious_count,
+                "distinct_count": suspicious_count,
+                "threshold": self.arp_spoof_threshold,
+                "target_ips": target_ips,
+                "targets_truncated": False,
+                "protected_target_ip": (
+                    recipient_ip
+                    if self._is_protected_destination(recipient_ip)
+                    else None
+                ),
+                "window_seconds": self.arp_spoof_window_seconds,
+                "rate_per_second": suspicious_count / self.arp_spoof_window_seconds,
+                "protocol_mix": "ARP",
+                "port_sample": [],
+                "scanned_range": None,
+                "arp_claimed_ip": claimed_ip,
+                "arp_claimed_mac": claimed_mac,
+                "arp_recipient_ip": recipient_ip,
+                "conflicting_replies": conflicting_count,
+                "unsolicited_replies": unsolicited_count,
+                "corroborated_count": corroborated_count,
+                "explanation": explanation,
+            }
+            self._active_arp_spoof_alerts[key] = alert
+            self._active_arp_spoof_alerts.move_to_end(key)
+            return alert
+
+    def _observe_arp_binding_locked(
+        self, address: str, mac: str, timestamp: float
+    ) -> None:
+        if address in {"", "0.0.0.0", "255.255.255.255"} or not mac:
+            return
+        mac = mac.lower()
+        self._arp_observed_bindings[address] = (mac, timestamp)
+        self._arp_observed_bindings.move_to_end(address)
+        while len(self._arp_observed_bindings) > self.max_sources:
+            self._arp_observed_bindings.popitem(last=False)
+
+    def _set_arp_binding_locked(
+        self, address: str, mac: str, timestamp: float
+    ) -> None:
+        self._arp_bindings[address] = (mac.lower(), timestamp)
+        self._arp_bindings.move_to_end(address)
+        while len(self._arp_bindings) > self.max_sources:
+            self._arp_bindings.popitem(last=False)
+
+    def _prune_arp_spoof_state_locked(self, timestamp: float) -> None:
+        request_cutoff = timestamp - ARP_REQUEST_CORRELATION_SECONDS
+        for key, requests in list(self._arp_requests.items()):
+            while requests and requests[0] < request_cutoff:
+                requests.popleft()
+            if not requests:
+                self._arp_requests.pop(key, None)
+        event_cutoff = timestamp - self.arp_spoof_window_seconds
+        for key, events in list(self._arp_spoof_events.items()):
+            while events and events[0]["timestamp"] < event_cutoff:
+                events.popleft()
+            if not events:
+                self._arp_spoof_events.pop(key, None)
+        binding_cutoff = timestamp - ARP_BINDING_TTL_SECONDS
+        for address, (_, binding_time) in list(self._arp_bindings.items()):
+            if binding_time < binding_cutoff:
+                self._arp_bindings.pop(address, None)
+        for address, (_, observed_time) in list(self._arp_observed_bindings.items()):
+            if observed_time < binding_cutoff:
+                self._arp_observed_bindings.pop(address, None)
+        for key, alert in list(self._active_arp_spoof_alerts.items()):
+            if (
+                timestamp - float(alert.get("_window_start", timestamp))
+                >= self.arp_spoof_window_seconds
+            ):
+                self._active_arp_spoof_alerts.pop(key, None)
+        alert_cutoff = timestamp - self.arp_spoof_window_seconds
+        for key, alert_time in list(self._last_arp_spoof_alert.items()):
+            if alert_time < alert_cutoff:
+                self._last_arp_spoof_alert.pop(key, None)
 
     def _prune_locked(self, cutoff: float) -> None:
         for source_ip, packets in list(self._packets.items()):
@@ -818,11 +1664,33 @@ class ScanHeuristic:
         for sender_key, timestamp in list(self._last_arp_alert.items()):
             if timestamp < cutoff:
                 self._last_arp_alert.pop(sender_key, None)
-
+        for alert_key, alert in list(self._active_alerts.items()):
+            if float(alert.get("_window_start") or 0) < cutoff:
+                self._active_alerts.pop(alert_key, None)
+        for sender_key, alert in list(self._active_arp_alerts.items()):
+            if float(alert.get("_window_start") or 0) < cutoff:
+                self._active_arp_alerts.pop(sender_key, None)
+        for flood_key, entries in list(self._flood_packets.items()):
+            flood_cutoff = (
+                entries[-1].timestamp
+                - max(self.flood_window_seconds, self.slowloris_window_seconds)
+                if entries
+                else cutoff
+            )
+            while entries and entries[0].timestamp < flood_cutoff:
+                entries.popleft()
+            if not entries:
+                self._flood_packets.pop(flood_key, None)
     def _ensure_capacity_locked(self, primary: OrderedDict, companion: OrderedDict) -> None:
         if len(primary) >= self.max_sources:
             oldest, _ = primary.popitem(last=False)
             companion.pop(oldest, None)
+
+    def poll_pending_alerts(self) -> list[dict]:
+        with self._lock:
+            alerts = list(self._pending_alerts)
+            self._pending_alerts.clear()
+        return alerts
 
 
 def _arp_who_has_request(packet: Any) -> Optional[tuple[str, str, str, float]]:
@@ -846,6 +1714,35 @@ def _arp_who_has_request(packet: Any) -> Optional[tuple[str, str, str, float]]:
     return sender_ip, sender_mac, target_ip, float(getattr(packet, "time", time.time()))
 
 
+def _arp_is_at_reply(
+    packet: Any,
+) -> Optional[tuple[str, str, str, float]]:
+    """Extract ARP is-at replies with the claimed address, MAC, and recipient."""
+    from scapy.layers.l2 import ARP
+
+    try:
+        arp = packet.getlayer(ARP)
+    except Exception:
+        return None
+    if arp is None or int(getattr(arp, "op", 0)) != 2:
+        return None
+    claimed_ip = str(getattr(arp, "psrc", "0.0.0.0") or "0.0.0.0")
+    claimed_mac = str(getattr(arp, "hwsrc", "") or "").lower()
+    recipient_ip = str(getattr(arp, "pdst", "0.0.0.0") or "0.0.0.0")
+    if (
+        claimed_ip in {"0.0.0.0", "255.255.255.255"}
+        or not claimed_mac
+        or claimed_mac == "00:00:00:00:00:00"
+    ):
+        return None
+    return (
+        claimed_ip,
+        claimed_mac,
+        recipient_ip,
+        float(getattr(packet, "time", time.time())),
+    )
+
+
 class LivePacketCapture:
     """Background Scapy capture with explicit permission/error reporting."""
 
@@ -862,9 +1759,23 @@ class LivePacketCapture:
         scan_distinct_hosts: int = 5,
         scan_distinct_ports: int = 10,
         scan_window_seconds: float = 2.0,
+        brute_force_threshold: int = 5,
+        brute_force_window_seconds: float = 10.0,
+        flood_threshold: int = 100,
+        flood_window_seconds: float = 2.0,
+        flood_source_threshold: int = 3,
+        slowloris_threshold: int = 10,
+        slowloris_window_seconds: float = 30.0,
+        slowloris_min_open_seconds: float = 5.0,
+        arp_spoof_threshold: int = 3,
+        arp_spoof_window_seconds: float = 10.0,
+        vulnerability_scan_threshold: int = 30,
+        vulnerability_scan_window_seconds: float = 30.0,
+        os_scan_threshold: int = 5,
         promiscuous: bool = False,
         scan_allowlist: tuple = (),
         protected_targets: Optional[tuple] = None,
+        excluded_ips: tuple[str, ...] = (),
         attacker_ips: tuple = (),
         local_addresses: tuple[str, ...] = (),
         outbound_flow_ttl_seconds: float = DEFAULT_OUTBOUND_FLOW_TTL_SECONDS,
@@ -873,15 +1784,30 @@ class LivePacketCapture:
         lock_directory: Optional[str] = None,
         restart_backoff_seconds: float = 1.0,
         max_restart_backoff_seconds: float = 30.0,
+        stall_timeout_seconds: float = 10.0,
+        max_restart_retries: int = 5,
     ):
         self.interface = detect_interface() if interface is None else interface
+        self.arp_enabled = (
+            self.interface == "lo" or interface_supports_arp(self.interface)
+        )
+        if not self.arp_enabled:
+            logger.warning(
+                "ARP-based detections are unavailable on NOARP interface %s",
+                self.interface,
+            )
         if not self.interface.strip():
             raise ValueError("capture interface must not be empty")
         if restart_backoff_seconds <= 0 or max_restart_backoff_seconds < restart_backoff_seconds:
             raise ValueError("capture restart backoff limits are invalid")
+        if stall_timeout_seconds <= 0 or max_restart_retries < 0:
+            raise ValueError("capture stall watchdog settings are invalid")
         self.restart_backoff_seconds = restart_backoff_seconds
         self.max_restart_backoff_seconds = max_restart_backoff_seconds
+        self.stall_timeout_seconds = stall_timeout_seconds
+        self.max_restart_retries = max_restart_retries
         self.restart_count = 0
+        self.stall_restart_count = 0
         self.started_at: Optional[float] = None
         self.first_packet_at: Optional[float] = None
         self.first_rule_threshold_at: Optional[float] = None
@@ -908,8 +1834,23 @@ class LivePacketCapture:
             distinct_hosts=scan_distinct_hosts,
             distinct_ports=scan_distinct_ports,
             window_seconds=scan_window_seconds,
+            brute_force_threshold=brute_force_threshold,
+            brute_force_window_seconds=brute_force_window_seconds,
+            flood_threshold=flood_threshold,
+            flood_window_seconds=flood_window_seconds,
+            flood_source_threshold=flood_source_threshold,
+            slowloris_threshold=slowloris_threshold,
+            slowloris_window_seconds=slowloris_window_seconds,
+            slowloris_min_open_seconds=slowloris_min_open_seconds,
+            arp_spoof_threshold=arp_spoof_threshold,
+            arp_spoof_window_seconds=arp_spoof_window_seconds,
+            vulnerability_scan_threshold=vulnerability_scan_threshold,
+            vulnerability_scan_window_seconds=vulnerability_scan_window_seconds,
+            os_scan_threshold=os_scan_threshold,
             allowed_networks=scan_allowlist,
             protected_hosts=protected_networks if protected_targets is not None else None,
+            excluded_ips=excluded_ips,
+            local_addresses=local_addresses,
         )
         self.protected_target_ips = tuple(
             str(value.network_address)
@@ -963,8 +1904,12 @@ class LivePacketCapture:
         self.arp_demo_hosts = ()
         self.error: Optional[str] = None
         self.running = False
+        self.stalled = False
+        self._max_stall_logged = False
         self._thread: Optional[threading.Thread] = None
+        self._watchdog_thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
+        self._restart_requested = threading.Event()
         self._lock = threading.Lock()
         self._interface_lock = InterfaceCaptureLock(
             self.interface, lock_directory=lock_directory
@@ -990,6 +1935,10 @@ class LivePacketCapture:
             )
             return
         self._stop.clear()
+        self._restart_requested.clear()
+        self.stalled = False
+        self.stall_restart_count = 0
+        self._max_stall_logged = False
         self.running = True
         self.started_at = time.time()
         self.error = None
@@ -1003,21 +1952,75 @@ class LivePacketCapture:
         )
         self._thread = threading.Thread(target=self._capture_loop, daemon=True)
         self._thread.start()
+        self._watchdog_thread = threading.Thread(
+            target=self._watchdog_loop,
+            daemon=True,
+            name=f"xai-ids-capture-watchdog-{self.interface}",
+        )
+        self._watchdog_thread.start()
 
     def stop(self) -> None:
         self._stop.set()
+        self._restart_requested.set()
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=3.0)
         if thread is None or not thread.is_alive():
             self.running = False
             self._interface_lock.release()
+        watchdog = self._watchdog_thread
+        if watchdog is not None and watchdog is not threading.current_thread():
+            watchdog.join(timeout=3.0)
 
     def seconds_since_last_packet(self, now: Optional[float] = None) -> Optional[float]:
         reference = self.last_packet_time or self.started_at
         if reference is None:
             return None
         return max((time.time() if now is None else now) - reference, 0.0)
+
+    def _check_for_stall(self, now: Optional[float] = None) -> bool:
+        """Mark a stale capture and request one restart of the existing loop."""
+        if not self.running or self._stop.is_set():
+            return False
+        age = self.seconds_since_last_packet(now=now)
+        if age is None or age < self.stall_timeout_seconds:
+            self.stalled = False
+            return False
+        if self._restart_requested.is_set():
+            return True
+        self.stalled = True
+        if self.stall_restart_count >= self.max_restart_retries:
+            if not self._max_stall_logged:
+                logger.error(
+                    "capture_stalled_max_restarts",
+                    extra={
+                        "event": "capture_stalled",
+                        "interface": self.interface,
+                        "seconds_since_last_packet": age,
+                        "restart_count": self.restart_count,
+                        "max_restart_retries": self.max_restart_retries,
+                    },
+                )
+                self._max_stall_logged = True
+            return True
+        self._restart_requested.set()
+        self._max_stall_logged = False
+        logger.warning(
+            "capture stalled; requesting sniffer restart",
+            extra={
+                "event": "capture_stalled",
+                "interface": self.interface,
+                "seconds_since_last_packet": age,
+                "restart_count": self.restart_count,
+                "stall_restart_count": self.stall_restart_count,
+            },
+        )
+        return True
+
+    def _watchdog_loop(self) -> None:
+        interval = min(1.0, max(self.stall_timeout_seconds / 4.0, 0.1))
+        while not self._stop.wait(interval):
+            self._check_for_stall()
 
     def poll_completed(self) -> list[Flow]:
         with self._lock:
@@ -1033,8 +2036,20 @@ class LivePacketCapture:
 
     def _capture_loop(self) -> None:
         backoff = self.restart_backoff_seconds
+        consecutive_failures = 0
         try:
             from scapy.sendrecv import sniff
+            from scapy.supersocket import L3RawSocket
+
+            raw_ip_capture = interface_uses_raw_ip(self.interface)
+            if raw_ip_capture:
+                logger.info(
+                    "using raw IP capture socket",
+                    extra={
+                        "event": "raw_ip_capture_enabled",
+                        "interface": self.interface,
+                    },
+                )
             while not self._stop.is_set():
                 sniff_kwargs = {
                     "iface": self.interface,
@@ -1045,20 +2060,55 @@ class LivePacketCapture:
                 }
                 if self.bpf_filter:
                     sniff_kwargs["filter"] = self.bpf_filter
+                if raw_ip_capture:
+                    sniff_kwargs["L2socket"] = L3RawSocket
                 try:
+                    if self._restart_requested.is_set():
+                        self._restart_requested.clear()
+                        if self.stall_restart_count >= self.max_restart_retries:
+                            self._stop.wait(backoff)
+                            continue
+                        self.stall_restart_count += 1
+                        self.restart_count += 1
+                        logger.warning(
+                            "restarting stalled capture socket",
+                            extra={
+                                "event": "capture_restart",
+                                "reason": "stalled",
+                                "restart_count": self.restart_count,
+                                "stall_restart_count": self.stall_restart_count,
+                            },
+                        )
+                        if self._stop.wait(backoff):
+                            break
+                        backoff = min(
+                            backoff * 2, self.max_restart_backoff_seconds
+                        )
+                    packets_before = self.metrics["packets_captured"]
                     sniff(**sniff_kwargs)
                     self.error = None
-                    backoff = self.restart_backoff_seconds
+                    consecutive_failures = 0
+                    if self.metrics["packets_captured"] > packets_before:
+                        self.stalled = False
+                        self.stall_restart_count = 0
+                        self._max_stall_logged = False
+                        backoff = self.restart_backoff_seconds
                 except Exception as exc:
                     self.error = f"Live capture failed on {self.interface!r}; retrying: {exc}"
+                    consecutive_failures += 1
                     self.restart_count += 1
                     logger.exception(
                         "capture_failed",
                         extra={"event": "capture_restart", "restart_count": self.restart_count},
                     )
-                    if self._stop.wait(backoff):
+                    failure_backoff = min(
+                        self.max_restart_backoff_seconds,
+                        max(backoff, self.restart_backoff_seconds)
+                        * (2 ** min(consecutive_failures - 1, 5)),
+                    )
+                    if self._stop.wait(failure_backoff):
                         break
-                    backoff = min(backoff * 2, self.max_restart_backoff_seconds)
+                    backoff = failure_backoff
                     continue
                 self._queue(self.assembler.expire())
         except Exception as exc:
@@ -1066,6 +2116,7 @@ class LivePacketCapture:
             logger.exception("capture_initialization_failed", extra={"event": "capture_failed"})
         finally:
             self.running = False
+            self.stalled = False
             self._interface_lock.release()
 
     def _on_packet(self, packet: Any) -> None:
@@ -1073,6 +2124,9 @@ class LivePacketCapture:
         first_packet = False
         with self._lock:
             self.metrics["packets_captured"] += 1
+            self.stalled = False
+            self.stall_restart_count = 0
+            self._max_stall_logged = False
             if self.first_packet_at is None:
                 self.first_packet_at = packet_timestamp
                 first_packet = True
@@ -1099,6 +2153,8 @@ class LivePacketCapture:
             target_ip = str(getattr(arp_layer, "pdst", "0.0.0.0") or "0.0.0.0")
             with self._lock:
                 self.metrics["arp_packets_seen"] += 1
+                if not self.arp_enabled:
+                    return
                 self.last_packet_time = float(getattr(packet, "time", time.time()))
                 if int(getattr(arp_layer, "op", 0) or 0) == 1:
                     if (
@@ -1136,6 +2192,17 @@ class LivePacketCapture:
                 )
                 if rule_alert is not None:
                     self._queue_rule_alert(rule_alert)
+            arp_reply_info = _arp_is_at_reply(packet)
+            if arp_reply_info is not None:
+                claimed_ip, claimed_mac, recipient_ip, timestamp = arp_reply_info
+                rule_alert = self.scan_heuristic.process_arp_reply(
+                    claimed_ip,
+                    claimed_mac,
+                    recipient_ip,
+                    timestamp,
+                )
+                if rule_alert is not None:
+                    self._queue_rule_alert(rule_alert)
             with self._lock:
                 self.metrics["packets_accepted"] += 1
             return
@@ -1165,9 +2232,14 @@ class LivePacketCapture:
             icmp_scan_record is not None
             and self.outbound_flows.matches_outbound_record(icmp_scan_record)
         )
-        rule_alert = None if is_reply else self.scan_heuristic.process(scan_record)
+        if is_reply:
+            rule_alert = self.scan_heuristic.observe_tcp_context(scan_record)
+        else:
+            rule_alert = self.scan_heuristic.process(scan_record)
         if rule_alert is not None:
             self._queue_rule_alert(rule_alert)
+        for pending_alert in self.scan_heuristic.poll_pending_alerts():
+            self._queue_rule_alert(pending_alert)
         queued = self.assembler.add_packet(record)
         self._queue(queued)
         with self._lock:
@@ -1370,26 +2442,56 @@ class LivePacketCapture:
         alert["timestamp_epoch"] = alert.get("timestamp")
         add_evidence_fields(alert)
         alert["severity"] = rule_severity(alert["evidence_band"])
+        existing = None
+        if alert.get("alert_update"):
+            existing = next(
+                (
+                    item for item in self.rule_alert_history
+                    if item.get("alert_id") == alert["alert_id"]
+                ),
+                None,
+            )
+            if existing is not None:
+                for field in (
+                    "capture_started_at",
+                    "first_packet_captured_at",
+                    "first_rule_threshold_at",
+                    "rule_threshold_crossed_at",
+                    "rule_alert_queued_at",
+                    "correlation_id",
+                    "correlated_alert_ids",
+                ):
+                    if existing.get(field) is not None:
+                        alert[field] = existing[field]
         threshold_timestamp = float(alert.get("timestamp") or time.time())
         if self.first_rule_threshold_at is None:
             self.first_rule_threshold_at = threshold_timestamp
         queued_at = time.time()
         alert.update(
             {
-                "capture_started_at": self._format_timestamp(self.started_at),
-                "first_packet_captured_at": self._format_timestamp(
-                    self.first_packet_at
-                ),
-                "first_rule_threshold_at": self._format_timestamp(
-                    self.first_rule_threshold_at
-                ),
-                "rule_threshold_crossed_at": self._format_timestamp(
-                    threshold_timestamp
-                ),
+                "capture_started_at": alert.get("capture_started_at")
+                or self._format_timestamp(self.started_at),
+                "first_packet_captured_at": alert.get("first_packet_captured_at")
+                or self._format_timestamp(self.first_packet_at),
+                "first_rule_threshold_at": alert.get("first_rule_threshold_at")
+                or self._format_timestamp(self.first_rule_threshold_at),
+                "rule_threshold_crossed_at": alert.get("rule_threshold_crossed_at")
+                or self._format_timestamp(threshold_timestamp),
                 "rule_alert_queued_at": self._format_timestamp(queued_at),
             }
         )
         with self._lock:
+            if existing is not None:
+                for index, item in enumerate(self.rule_alert_history):
+                    if item.get("alert_id") == alert["alert_id"]:
+                        self.rule_alert_history[index] = alert
+                        break
+                for index, item in enumerate(self.rule_alerts):
+                    if item.get("alert_id") == alert["alert_id"]:
+                        self.rule_alerts[index] = alert
+                        break
+                self.last_rule_alert_queued_at = queued_at
+                return
             timestamp = float(alert.get("timestamp") or time.time())
             cutoff = timestamp - 5 * 60
             while (
@@ -1436,6 +2538,9 @@ class LivePacketCapture:
 
 def detect_interface() -> str:
     """Return Scapy's active route interface, or its configured default."""
+    configured = os.getenv("CAPTURE_INTERFACE", os.getenv("XAI_IDS_CAPTURE_INTERFACE", ""))
+    if configured.strip():
+        return configured.strip()
     from scapy.config import conf
 
     try:
@@ -1456,3 +2561,34 @@ def detect_interface() -> str:
         if interface != "lo":
             return interface
     raise RuntimeError("No non-loopback network interface was detected")
+
+
+def interface_supports_arp(interface: str) -> bool:
+    """Return whether an interface can carry ARP frames."""
+    try:
+        result = subprocess.run(
+            ["ip", "-o", "link", "show", "dev", interface],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return "NOARP" not in result.stdout.split("<", 1)[-1].split(">", 1)[0].split(",")
+
+
+def interface_uses_raw_ip(interface: str) -> bool:
+    """Detect TUN-style interfaces that expose packets without Ethernet headers."""
+    if interface == "tailscale0":
+        return True
+    try:
+        result = subprocess.run(
+            ["ip", "-o", "link", "show", "dev", interface],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    flags = result.stdout.split("<", 1)[-1].split(">", 1)[0].split(",")
+    return "NOARP" in flags and "POINTOPOINT" in flags

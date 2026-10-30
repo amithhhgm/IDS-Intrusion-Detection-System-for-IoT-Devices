@@ -12,9 +12,11 @@ from dashboard.rule_alerts import (
     evidence_band,
     group_alerts_for_display,
     non_technical_rule_summary,
+    recommended_next_step,
     rule_severity,
     rule_target_details,
 )
+from dashboard.app import _rule_summary
 
 
 @pytest.mark.parametrize(
@@ -31,6 +33,49 @@ from dashboard.rule_alerts import (
 )
 def test_evidence_band_boundaries(ratio, band):
     assert evidence_band(ratio) == band
+
+
+def test_ping_sweep_summary_uses_target_ips_not_mac_destination():
+    summary = _rule_summary({
+        "class_name": "Recon-PingSweep (rule-based)",
+        "source_ip": "172.20.10.4",
+        "dest_ip": "00:11:22:33:44:55",
+        "target_ips": ["172.20.10.20", "172.20.10.21", "172.20.10.22"],
+        "timestamp": "12:00:00",
+        "observed_count": 3,
+        "threshold": 3,
+    })
+
+    assert "172.20.10.20, 172.20.10.21, 172.20.10.22" in summary
+    assert "00:11:22:33:44:55" not in summary
+
+
+def test_arp_spoof_alert_has_mitre_advisory_and_corroborated_evidence():
+    from dashboard.app import make_rule_alert
+
+    alert = make_rule_alert({
+        "timestamp": 100.0,
+        "source_ip": "172.20.10.1",
+        "source_mac": "80:32:53:f8:96:c5",
+        "dest_ip": "172.20.10.4",
+        "alert_type": "MITM-ArpSpoofing (rule-based)",
+        "explanation": "Repeated conflicting ARP claims.",
+        "observed_count": 3,
+        "threshold": 3,
+        "window_seconds": 10.0,
+        "arp_claimed_ip": "172.20.10.1",
+        "arp_claimed_mac": "80:32:53:f8:96:c5",
+        "arp_recipient_ip": "172.20.10.4",
+        "conflicting_replies": 3,
+        "unsolicited_replies": 3,
+        "corroborated_count": 3,
+    })
+
+    assert alert["mitre_attack"] == "T1557 Adversary-in-the-Middle"
+    assert alert["evidence_strength_ratio"] == 2.0
+    assert alert["evidence_band"] == "Moderate"
+    assert "Dynamic ARP Inspection" in alert["recommended_next_step"]
+    assert alert["confidence"] is None
 
 
 def test_evidence_fields_keep_rule_confidence_null_and_map_severity():
@@ -147,6 +192,61 @@ def test_rule_target_wording_distinguishes_arp_range_and_port_host():
     ]
 
 
+def test_repeated_connection_target_preserves_destination_port():
+    from dashboard.app import make_rule_alert
+
+    alert = make_rule_alert(
+        {
+            "alert_id": "brute-force-22",
+            "alert_type": "Repeated connection attempts (rule-based)",
+            "timestamp": 100.0,
+            "source_ip": "172.20.10.253",
+            "dest_ip": "172.20.10.71",
+            "destination_port": 22,
+            "observed_count": 5,
+            "threshold": 5,
+            "window_seconds": 10.0,
+            "explanation": "Repeated TCP connection attempts",
+        }
+    )
+
+    assert alert["destination_port"] == 22
+    assert "Target port: 22" in rule_target_details(alert)
+
+
+@pytest.mark.parametrize(
+    ("class_name", "expected"),
+    [
+        (
+            "Possible port scan (rule-based)",
+            ("should be running a scan", "ports were probed", "firewall"),
+        ),
+        (
+            "Possible host discovery (rule-based, ARP sweep)",
+            ("authorized administrator", "scanning tool", "router"),
+        ),
+        (
+            "Repeated connection attempts (rule-based)",
+            ("authentication logs", "sshd", "rate-limiting", "credentials"),
+        ),
+    ],
+)
+def test_rule_advisories_are_specific_and_actionable(class_name, expected):
+    advisory = recommended_next_step({"class_name": class_name})
+
+    assert all(fragment in advisory for fragment in expected)
+    assert advisory.endswith(
+        "This is advisory only; the IDS does not block automatically."
+    )
+
+
+def test_unknown_rule_gets_a_distinct_default_advisory():
+    advisory = recommended_next_step({"class_name": "Future rule"})
+
+    assert "rule-specific evidence" in advisory
+    assert advisory != recommended_next_step({"class_name": "Possible port scan"})
+
+
 def test_non_technical_summary_describes_network_mapping():
     summary = non_technical_rule_summary(
         {
@@ -171,6 +271,32 @@ def test_repeat_alerts_group_for_live_hygiene_without_dropping_members():
     assert len(groups) == 1
     assert groups[0]["kind"] == "repeat"
     assert groups[0]["alerts"] == [first, second]
+
+
+def test_repeat_alerts_can_render_as_separate_cards():
+    first = fake_rule("172.20.10.4", "Possible port scan (rule-based)", 100)
+    second = fake_rule("172.20.10.4", "Possible port scan (rule-based)", 102)
+
+    groups = group_alerts_for_display([first, second], group_repeats=False)
+
+    assert len(groups) == 2
+    assert all(group["kind"] == "repeat" for group in groups)
+    assert [group["alerts"] for group in groups] == [[first], [second]]
+
+
+def test_separate_mode_does_not_merge_correlated_same_type_alerts():
+    alerts = [
+        fake_rule("172.20.10.4", "Possible port scan (rule-based)", timestamp)
+        for timestamp in (100, 102, 104)
+    ]
+    for alert in alerts:
+        alert["correlation_id"] = "same-scan"
+
+    groups = group_alerts_for_display(alerts, group_repeats=False)
+
+    assert len(groups) == 3
+    assert all(len(group["alerts"]) == 1 for group in groups)
+    assert all(group["kind"] == "repeat" for group in groups)
 
 
 def test_rule_export_adds_evidence_fields_and_preserves_legacy_fields(tmp_path):
@@ -216,6 +342,46 @@ def test_rule_export_adds_evidence_fields_and_preserves_legacy_fields(tmp_path):
     assert exported["window_seconds"] == 2.0
     assert exported["rate_per_second"] == pytest.approx(95.5)
     assert exported["correlation_id"] == "fake-incident"
+
+
+def test_alert_hold_retains_cards_until_hold_expires():
+    import streamlit as st
+
+    from dashboard.app import retain_alerts
+
+    st.session_state["alert_display_started"] = {"one": 100.0, "two": 100.0}
+    alerts = [{"alert_id": "one"}, {"alert_id": "two"}, {"alert_id": "three"}]
+    assert retain_alerts(alerts, 1, 60.0, now=159.0) == alerts
+    assert retain_alerts(alerts, 1, 60.0, now=161.0) == [
+        {"alert_id": "three"}, {"alert_id": "two"}
+    ]
+
+
+def test_details_expander_state_is_keyed_by_alert_id():
+    import streamlit as st
+
+    from dashboard.app import details_expanded
+
+    st.session_state["alert_details_expanded"] = {"alert-1": True}
+    assert details_expanded("alert-1") is True
+    assert details_expanded("alert-2") is False
+
+
+def test_pause_freezes_ui_polling_without_stopping_capture():
+    from dashboard.app import should_poll_live_updates
+
+    assert should_poll_live_updates(True) is False
+    assert should_poll_live_updates(False) is True
+
+
+def test_held_alert_updates_use_one_alert_id():
+    import streamlit as st
+
+    from dashboard.app import retain_alerts
+
+    st.session_state["alert_display_started"] = {"same-id": 100.0}
+    updated = [{"alert_id": "same-id", "observed_count": 100}]
+    assert retain_alerts(updated + updated, 20, 60.0, now=101.0) == updated
 
 
 def test_scapy_built_arp_and_port_scan_alerts_produce_evidence_fields():
